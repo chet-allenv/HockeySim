@@ -1,0 +1,1 @@
+"""Crossover Hockey League application."""

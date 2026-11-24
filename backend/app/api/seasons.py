@@ -1,0 +1,160 @@
+from dataclasses import asdict
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Query, Request
+from sqlalchemy import select
+
+from app.api.routes import DB, Limit, Offset
+from app.models import League, LeagueOperation, LeagueRulesVersion, LeagueSeason, PlayerInjury, PlayoffSeries, SeasonGame, SimulationCheckpoint
+from app.schemas.seasons import GameOut, OperationOut, RulesApproval, RulesOut, RulesSubmission, RunPhase, SeasonOut, SeriesOut
+from app.services.league import DomainError, LeagueService
+from app.services.seasons import RulesService, SeasonService
+from app.services.analytics import indexed_statistics
+from app.simulation.game import ENGINE_VERSION, PlayedGame, RatedPlayer, TeamLineup, simulate_game
+from app.simulation.policy import RulesProposal
+from app.simulation.standings import aggregate_players, standings, validate_season
+
+router = APIRouter(prefix="/api/v1")
+
+
+@router.get("/rules/proposed-defaults")
+def proposed_defaults():
+    return {"status": "proposed_not_approved", "proposal": RulesProposal().payload(), "notes": [
+        "The 16-team, 80-game, two-conference format is fixed by the league baseline.",
+        "Opponent balancing, tiebreakers, home ice, overtime, draft order and progression values are proposals for commissioner review.",
+        "Paired home/away rounds guarantee 40 home and 40 away games; opponents meet four or six times.",
+        "Playoff home ice follows regular-season ranking with a 2-2-1-1-1 pattern and unlimited sudden-death overtime (a safety limit rejects unresolved runs).",
+        "Regular overtime is followed by paired best-of-three shootout attempts and sudden death. The deciding team goal is excluded from individual/goalie statistics.",
+        "The draft has no pick trades, and contracts/salary caps are not active in this proposed version.",
+        "Morale and consistency affect game form; injury proneness scales injury risk. They remain distinct public season traits with neutral initial defaults of 50.",
+        "Each GM has a separate persisted private preference profile seeded from their identity and public philosophy; exact preferences and valuations stay out of ordinary API responses.",
+    ]}
+
+
+@router.get("/leagues/{league_id}/rules", response_model=list[RulesOut])
+def league_rules(league_id: int, db: DB):
+    LeagueService(db).require(League, league_id)
+    return db.scalars(select(LeagueRulesVersion).where(LeagueRulesVersion.league_id == league_id).order_by(LeagueRulesVersion.version.desc())).all()
+
+
+@router.post("/leagues/{league_id}/rules", response_model=RulesOut, status_code=201)
+def propose_rules(league_id: int, data: RulesSubmission, db: DB):
+    return RulesService(db).submit(league_id, data.proposal)
+
+
+@router.post("/leagues/{league_id}/rules/{rules_id}/approve", response_model=RulesOut)
+def approve_rules(league_id: int, rules_id: int, data: RulesApproval, db: DB):
+    return RulesService(db).approve(league_id, rules_id, data)
+
+
+@router.post("/leagues/{league_id}/rules/{rules_id}/calibrate", response_model=RulesOut)
+def calibrate_rules(league_id: int, rules_id: int, db: DB):
+    return RulesService(db).calibrate(league_id, rules_id)
+
+
+@router.get("/leagues/{league_id}/seasons", response_model=list[SeasonOut])
+def seasons(league_id: int, db: DB):
+    LeagueService(db).require(League, league_id)
+    return db.scalars(select(LeagueSeason).where(LeagueSeason.league_id == league_id).order_by(LeagueSeason.season.desc())).all()
+
+
+@router.get("/leagues/{league_id}/operations", response_model=list[OperationOut])
+def operations(league_id: int, db: DB):
+    LeagueService(db).require(League, league_id)
+    return db.scalars(select(LeagueOperation).where(LeagueOperation.league_id == league_id).order_by(LeagueOperation.id.desc())).all()
+
+
+@router.post("/leagues/{league_id}/run/{action}", response_model=OperationOut)
+def run_phase(league_id: int, action: Literal["regular", "playoffs"], data: RunPhase, request: Request):
+    return SeasonService(request.app.state.session_factory, request.app.state.settings.data_dir).run(league_id, action, data)
+
+
+def get_season(db, league_id, number):
+    LeagueService(db).require(League, league_id)
+    return SeasonService.season(db, league_id, number)
+
+
+@router.get("/leagues/{league_id}/seasons/{number}/standings")
+def season_standings(league_id: int, number: int, db: DB):
+    season = get_season(db, league_id, number)
+    return standings(SeasonService.season_team_ids(db, season.id), SeasonService.completed_games(db, season.id))
+
+
+@router.get("/leagues/{league_id}/seasons/{number}/statistics")
+def season_statistics(league_id: int, number: int, db: DB, competition: Literal["regular", "playoffs"] = "regular"):
+    season = get_season(db, league_id, number)
+    return indexed_statistics(db, league_id, competition, season.id)
+
+
+@router.get("/leagues/{league_id}/seasons/{number}/games", response_model=list[GameOut])
+def season_games(league_id: int, number: int, db: DB, offset: Offset = 0, limit: Limit = 50, competition: Literal["regular", "playoffs"] = "regular"):
+    season = get_season(db, league_id, number)
+    games = db.scalars(select(SeasonGame).where(SeasonGame.season_id == season.id, SeasonGame.competition == competition).order_by(SeasonGame.game_number).offset(offset).limit(limit)).all()
+    result = []
+    for game in games:
+        played = PlayedGame.from_payload(game.payload) if game.payload else None
+        home, away = played.score() if played else (None, None)
+        result.append(GameOut(id=game.id, competition=game.competition, game_number=game.game_number, schedule_round=game.schedule_round, series_id=game.series_id, home_franchise_id=game.home_franchise_id, away_franchise_id=game.away_franchise_id, home_goals=home, away_goals=away, decision=played.decision if played else None, played_at=game.played_at))
+    return result
+
+
+@router.get("/leagues/{league_id}/seasons/{number}/playoffs", response_model=list[SeriesOut])
+def season_playoffs(league_id: int, number: int, db: DB):
+    season = get_season(db, league_id, number)
+    result = []
+    for series in db.scalars(select(PlayoffSeries).where(PlayoffSeries.season_id == season.id).order_by(PlayoffSeries.round_number, PlayoffSeries.series_number)):
+        games = db.scalars(select(SeasonGame).where(SeasonGame.series_id == series.id, SeasonGame.played_at.is_not(None))).all()
+        wins = [PlayedGame.from_payload(game.payload).winner_id for game in games]
+        result.append(SeriesOut(id=series.id, round_number=series.round_number, series_number=series.series_number, home_franchise_id=series.home_franchise_id, away_franchise_id=series.away_franchise_id, winner_franchise_id=series.winner_franchise_id, home_wins=wins.count(series.home_franchise_id), away_wins=wins.count(series.away_franchise_id)))
+    return result
+
+
+@router.get("/leagues/{league_id}/seasons/{number}/validation")
+def season_validation(league_id: int, number: int, db: DB):
+    season = get_season(db, league_id, number)
+    issues = validate_season(SeasonService.season_team_ids(db, season.id), SeasonService.completed_games(db, season.id))
+    return {"valid": not issues, "issues": issues, "engine_version": season.engine_version}
+
+
+@router.get("/games/{game_id}/events")
+def game_events(game_id: int, db: DB):
+    game = LeagueService(db).require(SeasonGame, game_id)
+    return (game.payload or {"status": "scheduled", "events": [], "home_id": game.home_franchise_id, "away_id": game.away_franchise_id}) | {"id": game.id, "competition": game.competition, "game_number": game.game_number, "random_seed": game.random_seed}
+
+
+@router.post("/games/{game_id}/replay")
+def replay_game(game_id: int, db: DB):
+    game = LeagueService(db).require(SeasonGame, game_id)
+    if not game.payload:
+        raise DomainError("This game has not been played")
+    def lineup(value):
+        return TeamLineup(value["id"], {slot: RatedPlayer(**player) for slot, player in value["starters"].items()}, tuple(RatedPlayer(**player) for player in value["bench"]))
+    season = db.get(LeagueSeason, game.season_id)
+    if season.engine_version != ENGINE_VERSION:
+        raise DomainError("Use the recorded engine version to replay this historical game")
+    rules = db.get(LeagueRulesVersion, season.rules_id)
+    inputs = game.payload["inputs"]
+    result = simulate_game(lineup(inputs["home"]), lineup(inputs["away"]), game.random_seed, RulesProposal.from_payload(rules.proposal), game.competition == "playoffs")
+    return {"matches": result == PlayedGame.from_payload(game.payload), "engine_version": season.engine_version}
+
+
+@router.get("/leagues/{league_id}/injuries")
+def injuries(league_id: int, db: DB):
+    LeagueService(db).require(League, league_id)
+    rows = db.execute(select(PlayerInjury, LeagueSeason.season).join(LeagueSeason).where(LeagueSeason.league_id == league_id).order_by(PlayerInjury.id.desc())).all()
+    return [{"id": injury.id, "player_id": injury.player_id, "franchise_id": injury.franchise_id, "season": season, "game_id": injury.game_id, "remaining_games": injury.remaining_games, "description": injury.description} for injury, season in rows]
+
+
+@router.get("/leagues/{league_id}/checkpoints")
+def checkpoints(league_id: int, db: DB):
+    LeagueService(db).require(League, league_id)
+    records = db.scalars(select(SimulationCheckpoint).where(SimulationCheckpoint.league_id == league_id).order_by(SimulationCheckpoint.id.desc())).all()
+    return [{"id": record.id, "season": record.season, "phase": record.phase, "created_at": record.created_at, "engine_version": record.engine_version, "random_seed": record.random_seed, "validation_status": record.validation_status} for record in records]
+
+
+@router.post("/leagues/{league_id}/checkpoints/{checkpoint_id}/restore-copy")
+def restore_checkpoint_copy(league_id: int, checkpoint_id: int, request: Request):
+    from app.services.checkpoints import CheckpointService
+    destination, report = CheckpointService(request.app.state.session_factory, request.app.state.settings.data_dir).restore_copy(league_id, checkpoint_id)
+    folder = destination.parent.relative_to(request.app.state.settings.data_dir.resolve()).as_posix()
+    return {"restored_filename": destination.name, "folder": folder, "validation": report, "live_database_changed": False, "activation": f"Stop the backend, set CHL_DATA_DIR to {destination.parent.as_posix()}, and restart to use the verified restored fork. The live database has not been overwritten."}

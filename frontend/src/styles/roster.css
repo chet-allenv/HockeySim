@@ -1,0 +1,18 @@
+.roster-editor { padding: 22px 25px; }
+.lineup-control { display: flex; align-items: center; justify-content: space-between; gap: 15px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.lineup-control select { min-width: 95px; }
+.roster-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 20px; }
+.founding-assignment { display: flex; align-items: flex-end; gap: 15px; flex-wrap: wrap; padding: 22px 25px; }
+.founding-assignment label { display: flex; flex-direction: column; gap: 8px; font-size: 11px; color: #6e806f; }
+.founding-assignment label:first-child { flex: 1; min-width: 190px; }
+.founding-assignment .muted, .founding-assignment .form-error { width: 100%; margin-bottom: 0; }
+.player-assignment { padding: 0; }
+.retirement-review { border-top: 1px solid var(--line); margin-top: 25px; padding-top: 22px; }
+.retirement-review h3 { font-size: 14px; margin-bottom: 10px; }
+.retirement-review p { font-size: 12px; color: var(--muted); max-width: 600px; }
+.button.danger { background: #8e4937; color: white; }
+@media (max-width: 650px) {
+  .roster-editor, .founding-assignment { padding: 18px; }
+  .player-assignment { padding: 0; }
+  .founding-assignment label:first-child { flex-basis: 100%; }
+}

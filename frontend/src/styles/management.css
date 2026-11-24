@@ -1,0 +1,46 @@
+.management-body { padding: 23px 25px; }
+.management-body > label, .prospect-card > label { display: flex; flex-direction: column; gap: 8px; margin-bottom: 17px; color: #6e806f; font-size: 12px; }
+.management-body > label input, .management-body > label textarea, .prospect-card textarea { width: 100%; }
+.management-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 17px 0; }
+.management-form { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 15px; margin: 15px 0 24px; }
+.management-form label { flex: 1; min-width: 140px; display: flex; flex-direction: column; gap: 8px; font-size: 11px; color: #6e806f; }
+.inline-check { display: flex !important; flex-direction: row !important; gap: 9px !important; align-items: center; font-size: 11px; color: #738274; line-height: 1.7; }
+.inline-check input { min-height: 15px; width: auto !important; flex-shrink: 0; }
+.batch-review { margin: 20px 0; }
+.prospects-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.prospect-card { border: 1px solid var(--line); border-radius: 5px; padding: 20px; margin: 18px 0; }
+.prospect-card h3 { font-size: 17px; margin-bottom: 8px; }
+.prospect-card p { color: var(--muted); font-size: 12px; }
+.prospect-card details { margin: 15px 0; font-size: 11px; }
+.prospect-card summary, .management-body summary { cursor: pointer; }
+.review-rationale { font-size: 12px; color: var(--muted); margin: 15px 0; white-space: pre-wrap; max-width: 700px; }
+.release-list > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 11px 0; font-size: 12px; }
+.trade-parties { display: grid; grid-template-columns: 1fr 1fr; gap: 25px; margin-bottom: 18px; }
+.trade-parties > section > label { display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
+.trade-parties h3 { font-size: 14px; margin-bottom: 9px; }
+.trade-parties p { font-size: 12px; color: var(--muted); }
+.trade-player-list { margin-top: 16px; max-height: 300px; overflow: auto; }
+.trade-player-list > label { padding: 7px 0; }
+.game-scoreboard { display: flex; justify-content: space-around; align-items: center; gap: 20px; padding: 32px; background: #173b44; color: #e3eeea; border-radius: 5px; margin-bottom: 25px; }
+.game-scoreboard > div { display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; }
+.game-scoreboard strong { font-size: 55px; font-weight: 550; }
+.game-scoreboard > span { font-size: 11px; color: #b2c6bc; }
+.game-scoreboard > div > span { font-size: 14px; }
+.story-editor { min-height: 220px; }
+.ai-request-form > label { display: flex; flex-direction: column; gap: 8px; font-size: 12px; margin-bottom: 18px; }
+.section-subtitle { margin: 25px 0 16px; font-size: 16px; }
+.story-list { padding: 7px 25px; }
+.story-list article { padding: 23px 0; border-bottom: 1px solid var(--line); }
+.story-list article:last-child { border: 0; }
+.story-list p { font-size: 12px; white-space: pre-wrap; margin-top: 17px; }
+.sidebar nav { overflow-y: auto; }
+.record-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 18px; padding: 23px 25px; }
+.record-grid > div { border: 1px solid var(--line); border-radius: 4px; padding: 17px; display: flex; flex-direction: column; gap: 9px; }
+.record-grid strong { font-size: 30px; font-weight: 550; }
+.record-grid a { font-size: 12px; }
+.record-grid small { font-size: 10px; color: var(--muted); }
+.career-totals { display: flex; flex-wrap: wrap; gap: 30px; padding: 22px 25px; }
+.career-totals > div { display: flex; flex-direction: column; gap: 8px; }
+.career-totals small { color: var(--muted); font-size: 11px; }
+@media (max-width: 900px) { .prospects-grid { grid-template-columns: 1fr; } }
+@media (max-width: 650px) { .trade-parties { grid-template-columns: 1fr; } .management-body { padding: 18px; } .management-form label { flex-basis: 100%; } .game-scoreboard { padding: 23px 15px; } .game-scoreboard > div > span { font-size: 11px; } }

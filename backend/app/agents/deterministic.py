@@ -1,0 +1,123 @@
+"""One deterministic implementation, instantiated independently for every GM."""
+from dataclasses import dataclass
+
+from app.agents.interfaces import DraftDecision, PlayerValuation, RosterDecision, TeamEvaluation, TradeNegotiation, TradeProposal
+
+
+@dataclass(frozen=True)
+class ScoutedPlayer:
+    id: int
+    position: str
+    secondary_positions: tuple[str, ...]
+    overall: int
+    potential: int
+    experience: int
+    universe: str
+
+
+def match_lineup(candidates: dict[str, list[int]]) -> dict[str, int] | None:
+    """Find a complete eligible matching rather than greedily consuming backups."""
+    slots = sorted(candidates, key=lambda slot: (len(candidates[slot]), slot))
+    def choose(index, assigned, used):
+        if index == len(slots):
+            return assigned.copy()
+        slot = slots[index]
+        for player_id in candidates[slot]:
+            if player_id not in used:
+                assigned[slot] = player_id
+                result = choose(index + 1, assigned, used | {player_id})
+                if result is not None:
+                    return result
+                assigned.pop(slot)
+        return None
+    return choose(0, {}, set())
+
+
+class DeterministicGMAgent:
+    def __init__(self, gm_id: int, franchise_id: int, universe: str, philosophy: str, public_attributes: dict[str, int], private_preferences: dict, players: dict[int, ScoutedPlayer], roster_ids: tuple[int, ...], ownership: dict[int, int] | None = None):
+        self.gm_id = gm_id
+        self.franchise_id = franchise_id
+        self.universe = universe
+        self.philosophy = philosophy.casefold()
+        self.public = public_attributes
+        self.private = private_preferences
+        self.players = players
+        self.roster_ids = roster_ids
+        self.ownership = ownership or {}
+
+    def evaluate_team(self, franchise_id: int) -> TeamEvaluation:
+        if franchise_id != self.franchise_id:
+            raise ValueError("An independent GM evaluates only their own franchise")
+        owned = [self.players[player_id] for player_id in self.roster_ids]
+        missing = tuple(position for position in ("C", "LW", "RW", "LD", "RD", "G") if not any(position in (player.position, *player.secondary_positions) for player in owned))
+        strategy = "develop" if "rebuild" in self.philosophy or "patient" in self.philosophy else "compete"
+        return TeamEvaluation(franchise_id, missing, strategy)
+
+    def value_player(self, player_id: int) -> PlayerValuation:
+        player = self.players[player_id]
+        strategy = self.evaluate_team(self.franchise_id).strategy
+        potential_weight = (.45 if strategy == "develop" else .18) + (self.public.get("analytics", 50) - 50) / 1000
+        value = player.overall * (1 - potential_weight) + player.potential * potential_weight
+        value -= max(0, player.experience - 8) * (.8 if strategy == "develop" else .4)
+        if player.position in self.evaluate_team(self.franchise_id).needs:
+            value += 8
+        if player.position == "G":
+            value += 3
+        loyalty = max(-10, min(10, float(self.private.get("universe_loyalty", 2))))
+        if player.universe.casefold() == self.universe.casefold():
+            value += loyalty
+        bias = self.private.get("position_bias", {})
+        value += max(-10, min(10, float(bias.get(player.position, 0)))) if isinstance(bias, dict) else 0
+        # Exact values are internal inputs, never ordinary public API fields.
+        return PlayerValuation(player_id, round(value, 3), "Internal strategy, ability, potential, experience and positional fit.")
+
+    def consider_trade(self, proposal: TradeProposal) -> TradeNegotiation:
+        if self.franchise_id == proposal.receiving_franchise_id:
+            giving, receiving = proposal.requested_player_ids, proposal.offered_player_ids
+        elif self.franchise_id == proposal.offering_franchise_id:
+            giving, receiving = proposal.offered_player_ids, proposal.requested_player_ids
+        else:
+            raise ValueError("GM is not a participant in this trade")
+        if not giving or not receiving or any(player_id not in self.roster_ids for player_id in giving):
+            return TradeNegotiation(proposal, "rejected")
+        outgoing = sum(self.value_player(player_id).internal_value for player_id in giving)
+        incoming = sum(self.value_player(player_id).internal_value for player_id in receiving)
+        threshold = max(.9, min(1.2, float(self.private.get("minimum_trade_ratio", 1.01)) + (self.public.get("trading", 50) - 50) / 2000))
+        projected = (set(self.roster_ids) - set(giving)) | set(receiving)
+        if len(projected) > 9:
+            return TradeNegotiation(proposal, "rejected")
+        candidates = {position: [player_id for player_id in sorted(projected) if position in (self.players[player_id].position, *self.players[player_id].secondary_positions)] for position in ("C", "LW", "RW", "LD", "RD", "G")}
+        if match_lineup(candidates) is None:
+            return TradeNegotiation(proposal, "rejected")
+        if incoming >= outgoing * threshold:
+            return TradeNegotiation(proposal, "accepted")
+        partner = proposal.offering_franchise_id if self.franchise_id == proposal.receiving_franchise_id else proposal.receiving_franchise_id
+        options = sorted((player_id for player_id, owner in self.ownership.items() if owner == partner), key=lambda player_id: (self.value_player(player_id).internal_value, player_id))
+        for alternative in options:
+            if self.value_player(alternative).internal_value < outgoing * threshold:
+                continue
+            projected = (set(self.roster_ids) - set(giving)) | {alternative}
+            candidates = {position: [player_id for player_id in sorted(projected) if position in (self.players[player_id].position, *self.players[player_id].secondary_positions)] for position in ("C", "LW", "RW", "LD", "RD", "G")}
+            if len(projected) <= 9 and match_lineup(candidates) is not None:
+                counter = TradeProposal(proposal.offering_franchise_id, proposal.receiving_franchise_id, (alternative,) if self.franchise_id == proposal.receiving_franchise_id else giving, giving if self.franchise_id == proposal.receiving_franchise_id else (alternative,))
+                if counter != proposal:
+                    return TradeNegotiation(proposal, "countered", counter)
+        return TradeNegotiation(proposal, "rejected")
+
+    def choose_roster(self, evaluation: TeamEvaluation) -> RosterDecision:
+        if evaluation.franchise_id != self.franchise_id:
+            raise ValueError("Roster decision must concern this GM's franchise")
+        ordered = sorted(self.roster_ids, key=lambda player_id: (-self.value_player(player_id).internal_value, player_id))
+        candidates = {position: [player_id for player_id in ordered if position in (self.players[player_id].position, *self.players[player_id].secondary_positions)] for position in ("C", "LW", "RW", "LD", "RD", "G")}
+        matched = match_lineup(candidates)
+        if matched is None:
+            return RosterDecision((), "A complete eligible lineup is unavailable; commissioner roster action is required.")
+        assignments = [(player_id, position) for position, player_id in matched.items()]
+        assignments += [(player_id, f"B{index}") for index, player_id in enumerate((p for p in ordered if p not in matched.values()), 1)]
+        return RosterDecision(tuple(assignments), "Selected a complete eligible lineup using this GM's roster evaluation.")
+
+    def choose_draft(self, prospect_ids: tuple[int, ...]) -> DraftDecision:
+        if not prospect_ids:
+            raise ValueError("No commissioner-approved eligible prospects are available")
+        prospect = max(prospect_ids, key=lambda player_id: (self.value_player(player_id).internal_value, -player_id))
+        return DraftDecision(prospect, "Selected for positional fit and the franchise's development strategy.")

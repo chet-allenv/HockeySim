@@ -1,0 +1,22 @@
+.activity-feed { list-style: none; margin: 0; padding: 6px 25px; }
+.activity-feed li { display: flex; gap: 13px; padding: 18px 0; border-bottom: 1px solid var(--line); }
+.activity-feed li:last-child { border-bottom: 0; }
+.activity-marker { flex-shrink: 0; margin-top: 5px; width: 6px; height: 6px; border-radius: 50%; background: #9aa887; }
+.activity-feed .eyebrow { font-size: 8px; margin-bottom: 6px; }
+.activity-feed p { font-size: 12px; line-height: 1.6; }
+.activity-feed time { display: block; font-size: 10px; color: var(--muted); margin-top: 7px; }
+.activity-links { display: flex; gap: 14px; font-size: 10px; color: #55715a; margin-top: 8px; }
+.activity-pagination { border-top: 1px solid var(--line); padding: 15px 25px; display: flex; align-items: center; justify-content: space-between; gap: 15px; }
+.activity-pagination > span { font-size: 11px; color: var(--muted); }
+.gm-office { padding: 24px 25px; }
+.gm-office > h3 { font-size: 20px; }
+.gm-office > p { color: var(--muted); font-size: 12px; margin-top: 9px; }
+.gm-appointment-form { display: flex; align-items: flex-end; gap: 15px; margin: 24px 0 14px; }
+.gm-appointment-form label { display: flex; flex-direction: column; gap: 8px; font-size: 11px; color: #6e806f; flex: 1; }
+.gm-dismissal { border-top: 1px solid var(--line); padding-top: 18px; margin-top: 22px; }
+.gm-dismissal p { font-size: 12px; color: var(--muted); }
+.tenure-note { display: block; font-size: 9px; color: var(--muted); margin-top: 5px; }
+@media (max-width: 650px) {
+  .gm-appointment-form { flex-wrap: wrap; }
+  .gm-appointment-form label { flex-basis: 100%; }
+}

@@ -1,0 +1,186 @@
+from datetime import date
+from uuid import uuid4
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.agents.deterministic import DeterministicGMAgent, ScoutedPlayer
+from app.agents.interfaces import TradeProposal
+from app.models import Franchise, GeneralManager, GeneralManagerPrivateProfile, League, Player, RosterMembership, TradeNegotiationRecord, utcnow
+from app.schemas.transactions import TradeCreate
+from app.services.activity import record_activity
+from app.services.league import DomainError, LeagueService, write_transaction
+
+PUBLIC_GM_ATTRIBUTES = ("trading", "drafting", "player_development", "negotiation", "analytics", "leadership", "risk_management")
+
+
+def gm_agent(session: Session, franchise_id: int, roster_ids: tuple[int, ...] | None = None) -> DeterministicGMAgent:
+    team = session.get(Franchise, franchise_id)
+    gm = session.scalar(select(GeneralManager).where(GeneralManager.current_franchise_id == franchise_id, GeneralManager.job_status == "active"))
+    if not team or not gm:
+        raise DomainError("Every participating franchise needs an active GM")
+    players = {player.id: ScoutedPlayer(player.id, player.primary_position, tuple(player.secondary_positions), player.overall_rating, player.potential_rating, player.league_experience, player.character_universe) for player in session.scalars(select(Player).where(Player.career_status == "active"))}
+    membership_rows = session.scalars(select(RosterMembership).where(RosterMembership.end_date.is_(None), RosterMembership.roster_status == "active")).all()
+    ownership = {member.player_id: member.franchise_id for member in membership_rows}
+    private = session.get(GeneralManagerPrivateProfile, gm.id)
+    return DeterministicGMAgent(gm.id, team.id, team.character_universe, gm.archetype, {key: getattr(gm.attributes, key) for key in PUBLIC_GM_ATTRIBUTES}, private.preferences if private else {}, players, roster_ids if roster_ids is not None else tuple(sorted(player_id for player_id, owner in ownership.items() if owner == team.id)), ownership)
+
+
+class TradeService:
+    def __init__(self, session: Session):
+        self.session = session
+        self.leagues = LeagueService(session)
+
+    def league(self, league_id: int) -> League:
+        league = self.leagues.require(League, league_id)
+        if league.current_phase != "offseason":
+            raise DomainError("The reviewed trade window is the offseason")
+        return league
+
+    @staticmethod
+    def proposal(record: TradeNegotiationRecord) -> TradeProposal:
+        return TradeProposal(record.offering_franchise_id, record.receiving_franchise_id, tuple(record.offered_player_ids), tuple(record.requested_player_ids))
+
+    def memberships(self, request: TradeCreate | TradeNegotiationRecord) -> dict[int, RosterMembership]:
+        result = {}
+        for team_id, player_ids in ((request.offering_franchise_id, request.offered_player_ids), (request.receiving_franchise_id, request.requested_player_ids)):
+            for player_id in player_ids:
+                player = self.leagues.require(Player, player_id)
+                membership = self.session.scalar(select(RosterMembership).where(RosterMembership.player_id == player_id, RosterMembership.franchise_id == team_id, RosterMembership.end_date.is_(None), RosterMembership.roster_status == "active"))
+                if player.career_status != "active" or not membership:
+                    raise DomainError("A proposed player is retired or no longer owned by the expected franchise")
+                result[player_id] = membership
+        return result
+
+    def create_record(self, league: League, request: TradeCreate) -> TradeNegotiationRecord:
+        existing = self.session.scalar(select(TradeNegotiationRecord).where(TradeNegotiationRecord.request_key == str(request.request_key)))
+        if existing:
+            if (existing.league_id, existing.offering_franchise_id, existing.receiving_franchise_id, existing.offered_player_ids, existing.requested_player_ids) != (league.id, request.offering_franchise_id, request.receiving_franchise_id, request.offered_player_ids, request.requested_player_ids):
+                raise DomainError("This request key belongs to a different trade")
+            return existing
+        teams = [self.leagues.require(Franchise, team_id) for team_id in (request.offering_franchise_id, request.receiving_franchise_id)]
+        if any(team.league_id != league.id or not team.active for team in teams):
+            raise DomainError("Trade partners must be active franchises in the same league")
+        members = self.memberships(request)
+        agents = [gm_agent(self.session, team.id) for team in teams]
+        if any(len(agent.roster_ids) - len(giving) + len(receiving) > 9 for agent, giving, receiving in ((agents[0], request.offered_player_ids, request.requested_player_ids), (agents[1], request.requested_player_ids, request.offered_player_ids))):
+            raise DomainError("The proposed exchange would exceed roster capacity")
+        if request.parent_id:
+            parent = self.leagues.require(TradeNegotiationRecord, request.parent_id)
+            if parent.league_id != league.id or parent.season != league.current_season or {parent.offering_franchise_id, parent.receiving_franchise_id} != {team.id for team in teams} or parent.status in ("completed", "countered"):
+                raise DomainError("Counteroffers must extend an unresolved current-season negotiation with the same partners")
+            parent.status = "countered"
+            parent.public_reasoning = "A counteroffer was proposed to improve the exchange."
+        record = TradeNegotiationRecord(league_id=league.id, season=league.current_season, offering_franchise_id=teams[0].id, receiving_franchise_id=teams[1].id, offered_player_ids=request.offered_player_ids, requested_player_ids=request.requested_player_ids, expected_memberships={"players": {str(player_id): member.id for player_id, member in members.items()}, "gms": {str(agent.franchise_id): agent.gm_id for agent in agents}}, parent_id=request.parent_id, request_key=str(request.request_key))
+        self.session.add(record)
+        self.session.flush()
+        record_activity(self.session, "trade_proposed", f"Trade proposal #{record.id} opened between {teams[0].name} and {teams[1].name}.", league=league)
+        return record
+
+    def create(self, league_id: int, request: TradeCreate) -> TradeNegotiationRecord:
+        with write_transaction(self.session):
+            return self.create_record(self.league(league_id), request)
+
+    def validate_current(self, league: League, record: TradeNegotiationRecord) -> list[DeterministicGMAgent]:
+        if record.league_id != league.id or record.season != league.current_season:
+            raise DomainError("Negotiation does not belong to this league's current season")
+        members = self.memberships(record)
+        if {str(player_id): member.id for player_id, member in members.items()} != record.expected_memberships["players"]:
+            raise DomainError("Player affiliations changed since this offer. Create a new proposal.")
+        agents = [gm_agent(self.session, team_id) for team_id in (record.offering_franchise_id, record.receiving_franchise_id)]
+        if {str(agent.franchise_id): agent.gm_id for agent in agents} != record.expected_memberships["gms"]:
+            raise DomainError("A participating GM changed. Create a new proposal for the new executive.")
+        return agents
+
+    def negotiate(self, league_id: int, trade_id: int) -> TradeNegotiationRecord:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            record = self.leagues.require(TradeNegotiationRecord, trade_id)
+            if record.status in ("accepted", "completed", "countered", "rejected"):
+                if record.league_id != league.id:
+                    raise DomainError("Trade not found in this league", 404)
+                return record
+            agents = self.validate_current(league, record)
+            results = [agent.consider_trade(self.proposal(record)) for agent in agents]
+            if all(result.status == "accepted" for result in results):
+                record.status = "accepted"
+                record.public_reasoning = "Both general managers accepted the exchange based on their independent roster evaluations. Commissioner execution is pending."
+            else:
+                depth, parent = 0, record
+                while parent.parent_id:
+                    depth += 1
+                    parent = self.leagues.require(TradeNegotiationRecord, parent.parent_id)
+                counter = next((result.counterproposal for result in reversed(results) if result.counterproposal), None)
+                if counter and depth < 4:
+                    child = self.create_record(league, TradeCreate(offering_franchise_id=counter.offering_franchise_id, receiving_franchise_id=counter.receiving_franchise_id, offered_player_ids=list(counter.offered_player_ids), requested_player_ids=list(counter.requested_player_ids), request_key=uuid4(), parent_id=record.id))
+                    child.public_reasoning = "A GM proposed this counteroffer to improve roster fit."
+                    return child
+                record.status = "rejected"
+                record.public_reasoning = "The exchange did not meet both franchises' roster strategies. No players moved."
+            record_activity(self.session, "trade_evaluated", f"Trade proposal #{record.id} was {record.status} after independent GM review.", league=league)
+        return record
+
+    def execute(self, league_id: int, trade_id: int) -> TradeNegotiationRecord:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            record = self.leagues.require(TradeNegotiationRecord, trade_id)
+            if record.league_id != league.id:
+                raise DomainError("Trade not found in this league", 404)
+            if record.status == "completed":
+                return record
+            if record.status != "accepted":
+                raise DomainError("Both GMs must accept the trade before commissioner execution")
+            agents = self.validate_current(league, record)
+            if any(agent.consider_trade(self.proposal(record)).status != "accepted" for agent in agents):
+                raise DomainError("Current roster evaluations no longer support this trade")
+            projected = [tuple(sorted((set(agents[0].roster_ids) - set(record.offered_player_ids)) | set(record.requested_player_ids))), tuple(sorted((set(agents[1].roster_ids) - set(record.requested_player_ids)) | set(record.offered_player_ids)))]
+            projected_agents = [gm_agent(self.session, agent.franchise_id, player_ids) for agent, player_ids in zip(agents, projected)]
+            decisions = [agent.choose_roster(agent.evaluate_team(agent.franchise_id)) for agent in projected_agents]
+            if any(not decision.assignments or len(decision.assignments) > 9 for decision in decisions):
+                raise DomainError("Both projected franchises need valid complete lineups within capacity")
+            originals = list(self.session.scalars(select(RosterMembership).where(RosterMembership.franchise_id.in_([agent.franchise_id for agent in agents]), RosterMembership.end_date.is_(None))))
+            for member in originals:
+                member.end_date = date.today()
+                member.roster_status = "inactive"
+            self.session.flush()
+            for agent, decision in zip(agents, decisions):
+                for player_id, position in decision.assignments:
+                    player = self.leagues.require(Player, player_id)
+                    rating_season = league.current_season + 1 if any(a.season == league.current_season + 1 for a in player.attributes) else league.current_season
+                    self.leagues.validate_roster_position(player, position, rating_season)
+                    self.session.add(RosterMembership(player_id=player_id, franchise_id=agent.franchise_id, season=rating_season, assigned_position=position))
+                record_activity(self.session, "trade_completed", f"Trade #{record.id} completed: {len(record.offered_player_ids)} players exchanged for {len(record.requested_player_ids)}. Prior affiliations were preserved.", league=league, franchise_id=agent.franchise_id)
+            record.status = "completed"
+            record.completed_at = utcnow()
+            record.public_reasoning = "The agreed exchange completed atomically and both franchises have eligible lineups."
+        return record
+
+    def autonomous_proposals(self, league_id: int, limit: int = 4) -> list[TradeNegotiationRecord]:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            teams = list(self.session.scalars(select(Franchise).where(Franchise.league_id == league.id, Franchise.active.is_(True)).order_by(Franchise.id)))
+            agents = [gm_agent(self.session, team.id) for team in teams]
+            existing = {(tuple(record.offered_player_ids), tuple(record.requested_player_ids)) for record in self.session.scalars(select(TradeNegotiationRecord).where(TradeNegotiationRecord.league_id == league.id, TradeNegotiationRecord.season == league.current_season))}
+            proposed = []
+            for index, offering in enumerate(agents):
+                for receiving in agents[index + 1:]:
+                    accepted = None
+                    for outgoing in sorted(offering.roster_ids, key=lambda player_id: offering.value_player(player_id).internal_value):
+                        for incoming in sorted(receiving.roster_ids, key=lambda player_id: receiving.value_player(player_id).internal_value):
+                            if ((outgoing,), (incoming,)) in existing or ((incoming,), (outgoing,)) in existing:
+                                continue
+                            candidate = TradeProposal(offering.franchise_id, receiving.franchise_id, (outgoing,), (incoming,))
+                            if offering.consider_trade(candidate).status == receiving.consider_trade(candidate).status == "accepted":
+                                accepted = candidate
+                                break
+                        if accepted:
+                            break
+                    if accepted:
+                        record = self.create_record(league, TradeCreate(offering_franchise_id=accepted.offering_franchise_id, receiving_franchise_id=accepted.receiving_franchise_id, offered_player_ids=list(accepted.offered_player_ids), requested_player_ids=list(accepted.requested_player_ids), request_key=uuid4()))
+                        record.public_reasoning = "An autonomous GM proposed this exchange for commissioner review and formal negotiation."
+                        proposed.append(record)
+                        if len(proposed) >= limit:
+                            return proposed
+            if not proposed:
+                record_activity(self.session, "gm_review_complete", "Independent GMs reviewed available exchanges and found no new mutually acceptable proposals.", league=league)
+            return proposed

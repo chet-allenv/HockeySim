@@ -1,0 +1,45 @@
+from fastapi import APIRouter, Request
+from sqlalchemy import select
+
+from app.api.routes import DB, Limit, Offset
+from app.models import AIUsageRecord, League, LeagueStory
+from app.schemas.ai import AIRequest, StoryApproval
+from app.services.league import LeagueService
+from app.services.optional_ai import OptionalAIService
+
+router = APIRouter(prefix="/api/v1")
+
+
+def service(request: Request) -> OptionalAIService:
+    return OptionalAIService(request.app.state.session_factory, request.app.state.settings, getattr(request.app.state, "ai_provider", None))
+
+
+@router.get("/leagues/{league_id}/ai/status")
+def ai_status(league_id: int, request: Request):
+    return service(request).status(league_id)
+
+
+@router.post("/leagues/{league_id}/ai/requests")
+def ai_request(league_id: int, data: AIRequest, request: Request):
+    return service(request).generate(league_id, data)
+
+
+@router.get("/leagues/{league_id}/ai/usage")
+def ai_usage(league_id: int, db: DB, offset: Offset = 0, limit: Limit = 50):
+    LeagueService(db).require(League, league_id)
+    records = db.scalars(select(AIUsageRecord).where(AIUsageRecord.league_id == league_id).order_by(AIUsageRecord.id.desc()).offset(offset).limit(limit)).all()
+    archived = dict(db.execute(select(LeagueStory.usage_id, LeagueStory.id).where(LeagueStory.league_id == league_id)).all())
+    return [{"id": record.id, "season": record.season, "purpose": record.purpose, "model": record.model, "input_tokens": record.input_tokens, "output_tokens": record.output_tokens, "reserved_tokens": record.reserved_tokens, "status": record.status, "result": record.result, "story_id": archived.get(record.id), "created_at": record.created_at} for record in records]
+
+
+@router.post("/leagues/{league_id}/ai/requests/{usage_id}/approve-story")
+def approve_story(league_id: int, usage_id: int, data: StoryApproval, request: Request):
+    story = service(request).approve_story(league_id, usage_id, data)
+    return {"id": story.id, "season": story.season, "usage_id": story.usage_id, "title": story.title, "body": story.body, "created_at": story.created_at, "source": "Commissioner-reviewed AI-assisted draft"}
+
+
+@router.get("/leagues/{league_id}/stories")
+def league_stories(league_id: int, db: DB, offset: Offset = 0, limit: Limit = 50):
+    LeagueService(db).require(League, league_id)
+    stories = db.scalars(select(LeagueStory).where(LeagueStory.league_id == league_id).order_by(LeagueStory.id.desc()).offset(offset).limit(limit)).all()
+    return [{"id": story.id, "season": story.season, "usage_id": story.usage_id, "title": story.title, "body": story.body, "created_at": story.created_at, "source": "Commissioner-reviewed AI-assisted draft"} for story in stories]

@@ -1,0 +1,321 @@
+"""Resumable, idempotent phase execution; a regular season never runs playoffs."""
+from collections import Counter
+from dataclasses import asdict
+from pathlib import Path
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.models import Franchise, GeneralManager, League, LeagueOperation, LeagueRulesVersion, LeagueSeason, Player, PlayerGameStatistics, PlayerInjury, PlayoffSeries, SeasonGame, utcnow
+from app.repositories.directory import DirectoryRepository
+from app.schemas.seasons import RulesApproval, RunPhase
+from app.services.activity import record_activity
+from app.services.league import DomainError, LeagueService, write_transaction
+from app.simulation.game import ENGINE_VERSION, PlayedGame, RatedPlayer, TeamLineup, player_statistics, simulate_game
+from app.simulation.policy import GOALIE_ATTRIBUTES, POSITIONS, SKATER_ATTRIBUTES, RulesProposal, game_seed
+from app.simulation.schedule import schedule_games
+from app.simulation.standings import aggregate_players, standings, validate_season
+from app.simulation.calibration import calibration_report
+from app.agents.deterministic import match_lineup
+
+
+class RulesService:
+    def __init__(self, session: Session):
+        self.session = session
+        self.leagues = LeagueService(session)
+
+    def ensure_unfrozen(self, league: League) -> None:
+        if league.current_phase == "offseason":
+            operation = self.session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league.id, LeagueOperation.season == league.current_season, LeagueOperation.action == "offseason"))
+            if operation is None or operation.result.get("stage") != "rules_review":
+                raise DomainError("Rules are frozen after development preparation. Review a new version in the next offseason.")
+
+    def submit(self, league_id: int, payload: dict) -> LeagueRulesVersion:
+        try:
+            proposal = RulesProposal.from_payload(payload)
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            raise DomainError(f"Invalid rules proposal: {error}", 422) from None
+        with write_transaction(self.session):
+            league = self.leagues.require(League, league_id)
+            if league.current_phase not in ("setup", "offseason"):
+                raise DomainError("Rules may only be proposed during setup or offseason")
+            self.ensure_unfrozen(league)
+            version = (self.session.scalar(select(func.max(LeagueRulesVersion.version)).where(LeagueRulesVersion.league_id == league.id)) or 0) + 1
+            record = LeagueRulesVersion(league_id=league.id, version=version, proposal=proposal.payload(), fingerprint=proposal.fingerprint())
+            self.session.add(record)
+            record_activity(self.session, "rules_proposed", f"Rule proposal version {version} is ready for commissioner review.", league=league)
+        return record
+
+    def approve(self, league_id: int, rules_id: int, approval: RulesApproval) -> LeagueRulesVersion:
+        with write_transaction(self.session):
+            league = self.leagues.require(League, league_id)
+            record = self.leagues.require(LeagueRulesVersion, rules_id)
+            if record.league_id != league.id:
+                raise DomainError("Rules do not belong to this league", 404)
+            if league.current_phase not in ("setup", "offseason"):
+                raise DomainError("Rules cannot change during an active competition")
+            self.ensure_unfrozen(league)
+            if approval.fingerprint != record.fingerprint:
+                raise DomainError("Rules changed since review. Reload the proposal.")
+            if not record.calibration_report or not record.calibration_report.get("valid") or record.calibration_report.get("rules_fingerprint") != record.fingerprint or record.calibration_report.get("engine_version") != ENGINE_VERSION:
+                raise DomainError("Run and review a successful engine calibration for this proposal before approval")
+            if record.status != "approved":
+                record.status = "approved"
+                record.approved_at = utcnow()
+                record_activity(self.session, "rules_approved", f"The commissioner approved rules version {record.version}, founding identities/ratings, and the test-season review.", league=league)
+        return record
+
+    def calibrate(self, league_id: int, rules_id: int) -> LeagueRulesVersion:
+        with write_transaction(self.session):
+            league = self.leagues.require(League, league_id)
+            record = self.leagues.require(LeagueRulesVersion, rules_id)
+            if record.league_id != league.id:
+                raise DomainError("Rules do not belong to this league", 404)
+            if record.status == "approved":
+                return record
+            record.calibration_report = calibration_report(RulesProposal.from_payload(record.proposal))
+            record_activity(self.session, "rules_calibrated", f"Rules version {record.version} completed a synthetic 640-game engine calibration for commissioner review.", league=league)
+        return record
+
+
+class SeasonService:
+    def __init__(self, factory: sessionmaker[Session], data_dir: Path | None = None):
+        self.factory = factory
+        self.data_dir = data_dir
+
+    @staticmethod
+    def season(session: Session, league_id: int, number: int) -> LeagueSeason:
+        season = session.scalar(select(LeagueSeason).where(LeagueSeason.league_id == league_id, LeagueSeason.season == number))
+        if not season:
+            raise DomainError("Season not found", 404)
+        return season
+
+    @staticmethod
+    def completed_games(session: Session, season_id: int, competition: str = "regular") -> list[PlayedGame]:
+        payloads = session.scalars(select(SeasonGame.payload).where(SeasonGame.season_id == season_id, SeasonGame.competition == competition, SeasonGame.played_at.is_not(None)).order_by(SeasonGame.game_number)).all()
+        return [PlayedGame.from_payload(payload) for payload in payloads]
+
+    @staticmethod
+    def teams(session: Session, league_id: int) -> list[Franchise]:
+        return list(session.scalars(select(Franchise).where(Franchise.league_id == league_id, Franchise.active.is_(True)).order_by(Franchise.id)))
+
+    @staticmethod
+    def season_team_ids(session: Session, season_id: int) -> list[int]:
+        home = select(SeasonGame.home_franchise_id).where(SeasonGame.season_id == season_id, SeasonGame.competition == "regular")
+        away = select(SeasonGame.away_franchise_id).where(SeasonGame.season_id == season_id, SeasonGame.competition == "regular")
+        return sorted(session.scalars(home.union(away)).all())
+
+    def start(self, league_id: int, action: str, request: RunPhase) -> int:
+        with self.factory() as session, write_transaction(session):
+            leagues = LeagueService(session)
+            league = leagues.require(League, league_id)
+            by_key = session.scalar(select(LeagueOperation).where(LeagueOperation.request_key == str(request.request_key)))
+            if by_key:
+                if (by_key.league_id, by_key.season, by_key.action) != (league_id, request.expected_season, action):
+                    raise DomainError("This request key belongs to another operation")
+                return by_key.id
+            if league.current_season != request.expected_season:
+                raise DomainError("League season changed. Refresh before advancing.")
+            existing = session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league_id, LeagueOperation.season == league.current_season, LeagueOperation.action == action))
+            if existing:
+                return existing.id
+            if action == "regular":
+                if league.current_phase not in ("setup", "offseason"):
+                    raise DomainError("Regular-season simulation is not available in this phase")
+                report = leagues.validation(league_id)
+                if report.issues:
+                    raise DomainError("League setup is incomplete: " + "; ".join(issue.message for issue in report.issues[:5]))
+                approved = session.scalar(select(LeagueRulesVersion).where(LeagueRulesVersion.league_id == league_id, LeagueRulesVersion.status == "approved").order_by(LeagueRulesVersion.version.desc()))
+                if not approved:
+                    raise DomainError("Approve a reviewed rules proposal before simulation")
+                season = LeagueSeason(league_id=league_id, season=league.current_season, rules_id=approved.id, random_seed=request.seed, engine_version=ENGINE_VERSION, status="regular_running")
+                session.add(season)
+                session.flush()
+                policy = RulesProposal.from_payload(approved.proposal)
+                for number, game in enumerate(schedule_games([team.id for team in self.teams(session, league_id)], request.seed, policy.regular_games), 1):
+                    session.add(SeasonGame(season_id=season.id, competition="regular", game_number=number, schedule_round=game.sequence, home_franchise_id=game.home_franchise_id, away_franchise_id=game.away_franchise_id, random_seed=game_seed(request.seed, game.game_id)))
+                league.current_phase = "regular_season"
+            elif action == "playoffs":
+                season = self.season(session, league_id, league.current_season)
+                if season.status != "regular_complete":
+                    raise DomainError("Complete and review the regular season before starting playoffs")
+                season.status = "playoffs_running"
+                league.current_phase = "playoffs"
+                team_ids = self.season_team_ids(session, season.id)
+                ranked = standings(team_ids, self.completed_games(session, season.id))
+                teams = {team_id: session.get(Franchise, team_id) for team_id in team_ids}
+                conferences = sorted({team.conference for team in teams.values()})
+                pairs = []
+                for conference in conferences:
+                    qualifiers = [row["franchise_id"] for row in ranked if teams[row["franchise_id"]].conference == conference][:4]
+                    pairs += [(qualifiers[0], qualifiers[3]), (qualifiers[1], qualifiers[2])]
+                for number, (home, away) in enumerate(pairs, 1):
+                    session.add(PlayoffSeries(season_id=season.id, round_number=1, series_number=number, home_franchise_id=home, away_franchise_id=away))
+            else:
+                raise DomainError("Unsupported simulation action", 422)
+            operation = LeagueOperation(league_id=league_id, season=league.current_season, action=action, request_key=str(request.request_key))
+            session.add(operation)
+            session.flush()
+            record_activity(session, "phase_started", f"Season {league.current_season} {action} simulation started with seed {request.seed}.", league=league)
+            return operation.id
+
+    @staticmethod
+    def lineup(session: Session, team: Franchise, season: LeagueSeason) -> TeamLineup:
+        roster = DirectoryRepository(session).roster(team.id)
+        memberships = {member.player_id: member for member in roster}
+        injured = set(session.scalars(select(PlayerInjury.player_id).where(PlayerInjury.season_id == season.id, PlayerInjury.remaining_games > 0)))
+        players = list(session.scalars(select(Player).where(Player.id.in_(memberships))))
+        available = {player.id: player for player in players if player.career_status == "active" and player.id not in injured}
+        candidates = {}
+        for position in POSITIONS:
+            incumbent = next((p for p in available.values() if memberships[p.id].assigned_position == position), None)
+            alternatives = [p for p in available.values() if memberships[p.id].assigned_position.startswith("B") and position in [p.primary_position, *p.secondary_positions]]
+            candidates[position] = ([incumbent.id] if incumbent else []) + [p.id for p in sorted(alternatives, key=lambda p: (-p.overall_rating, p.id))]
+        matching = match_lineup(candidates)
+        if matching is None:
+            missing = ", ".join(position for position, options in candidates.items() if not options) or "a complete set of distinct eligible starters"
+            raise DomainError(f"{team.name} needs healthy starters at {missing}. Review its lineup and injuries.")
+        chosen = {position: available[player_id] for position, player_id in matching.items()}
+        used = set(matching.values())
+        def rated(player):
+            attributes = next((a for a in player.attributes if a.season == season.season), None)
+            goalie = next((a for a in player.goalie_attributes if a.season == season.season), None)
+            if not attributes:
+                raise DomainError(f"{player.name} needs season {season.season} ratings")
+            return RatedPlayer(player.id, player.primary_position, {key: getattr(attributes, key) for key in SKATER_ATTRIBUTES}, {key: getattr(goalie, key) for key in GOALIE_ATTRIBUTES} if goalie else {}, player.archetype, player.morale, player.consistency, player.injury_proneness)
+        lineup = TeamLineup(team.id, {slot: rated(player) for slot, player in chosen.items()}, tuple(rated(p) for p in available.values() if p.id not in used))
+        if not lineup.starters["G"].goalie_attributes:
+            raise DomainError(f"{team.name}'s starting goalie needs current goalie ratings")
+        return lineup
+
+    def play(self, session: Session, league: League, season: LeagueSeason, game: SeasonGame) -> None:
+        if game.played_at is not None:
+            return
+        if season.engine_version != ENGINE_VERSION:
+            raise DomainError("This season requires a different engine version; do not silently change replay rules")
+        home = session.get(Franchise, game.home_franchise_id)
+        away = session.get(Franchise, game.away_franchise_id)
+        home_lineup, away_lineup = self.lineup(session, home, season), self.lineup(session, away, season)
+        rule = session.get(LeagueRulesVersion, season.rules_id)
+        policy = RulesProposal.from_payload(rule.proposal)
+        result = simulate_game(home_lineup, away_lineup, game.random_seed, policy, game.competition == "playoffs")
+        game.payload = result.payload() | {"inputs": {"home": asdict(home_lineup), "away": asdict(away_lineup)}, "rules_fingerprint": rule.fingerprint, "engine_version": ENGINE_VERSION}
+        game.played_at = utcnow()
+        statistics = player_statistics(result)
+        for player_id, team_id, goalie in result.participants:
+            session.add(PlayerGameStatistics(game_id=game.id, player_id=player_id, franchise_id=team_id, is_goalie=goalie, data=statistics[player_id]))
+        for injury in session.scalars(select(PlayerInjury).where(PlayerInjury.season_id == season.id, PlayerInjury.franchise_id.in_([home.id, away.id]), PlayerInjury.remaining_games > 0)):
+            injury.remaining_games -= 1
+            if injury.remaining_games == 0:
+                player = session.get(Player, injury.player_id)
+                record_activity(session, "injury_recovered", f"{player.name} is available after recovery.", league=league, franchise_id=injury.franchise_id, player_id=player.id)
+        for event in result.events:
+            if event.kind == "injury":
+                session.add(PlayerInjury(player_id=event.player_id, game_id=game.id, franchise_id=event.franchise_id, season_id=season.id, remaining_games=event.duration))
+                player = session.get(Player, event.player_id)
+                record_activity(session, "player_injured", f"{player.name} will miss {event.duration} team games after a game injury.", league=league, franchise_id=event.franchise_id, player_id=player.id)
+        home_score, away_score = result.score()
+        record_activity(session, "game_played", f"{home.name} {home_score}–{away_score} {away.name} ({result.decision}).", league=league)
+
+    def next_playoff_game(self, session: Session, season: LeagueSeason) -> SeasonGame | None:
+        series = list(session.scalars(select(PlayoffSeries).where(PlayoffSeries.season_id == season.id).order_by(PlayoffSeries.round_number, PlayoffSeries.series_number)))
+        current = next((s for s in series if s.winner_franchise_id is None), None)
+        if current is None:
+            previous_round = max(s.round_number for s in series)
+            if previous_round == 3:
+                season.champion_franchise_id = series[-1].winner_franchise_id
+                return None
+            winners = [s.winner_franchise_id for s in series if s.round_number == previous_round]
+            ranked = [row["franchise_id"] for row in standings(self.season_team_ids(session, season.id), self.completed_games(session, season.id))]
+            for number in range(0, len(winners), 2):
+                home, away = sorted(winners[number:number + 2], key=ranked.index)
+                session.add(PlayoffSeries(season_id=season.id, round_number=previous_round + 1, series_number=number // 2 + 1, home_franchise_id=home, away_franchise_id=away))
+            session.flush()
+            return self.next_playoff_game(session, season)
+        previous = list(session.scalars(select(SeasonGame).where(SeasonGame.series_id == current.id).order_by(SeasonGame.game_number)))
+        wins = Counter(PlayedGame.from_payload(g.payload).winner_id for g in previous if g.payload)
+        winner = next((team_id for team_id, count in wins.items() if count >= 4), None)
+        if winner is not None:
+            current.winner_franchise_id = winner
+            session.flush()
+            return self.next_playoff_game(session, season)
+        pending = next((g for g in previous if g.payload is None), None)
+        if pending:
+            return pending
+        home, away = current.home_franchise_id, current.away_franchise_id
+        if len(previous) not in (0, 1, 4, 6):
+            home, away = away, home
+        number = (session.scalar(select(func.max(SeasonGame.game_number)).where(SeasonGame.season_id == season.id, SeasonGame.competition == "playoffs")) or 0) + 1
+        game = SeasonGame(season_id=season.id, competition="playoffs", game_number=number, schedule_round=current.round_number, series_id=current.id, home_franchise_id=home, away_franchise_id=away, random_seed=game_seed(season.random_seed, f"playoffs-{current.round_number}-{current.series_number}-{len(previous)}"))
+        session.add(game)
+        session.flush()
+        return game
+
+    def run(self, league_id: int, action: str, request: RunPhase) -> LeagueOperation:
+        checkpoint = None
+        if self.data_dir is not None:
+            from app.services.checkpoints import CheckpointService
+            checkpoint = CheckpointService(self.factory, self.data_dir)
+            with self.factory() as session:
+                league = LeagueService(session).require(League, league_id)
+                current = league.current_season == request.expected_season
+                season = session.scalar(select(LeagueSeason).where(LeagueSeason.league_id == league_id, LeagueSeason.season == request.expected_season))
+                before_playoffs = current and action == "playoffs" and season is not None and season.status == "regular_complete"
+                before_regular = current and action == "regular" and season is None and league.current_season > 1
+                previous = session.scalar(select(LeagueSeason).where(LeagueSeason.league_id == league_id, LeagueSeason.season == request.expected_season - 1)) if before_regular else None
+            if before_playoffs:
+                checkpoint.create(league_id, request.expected_season, "end_regular", request.seed)
+            if previous is not None:
+                checkpoint.create(league_id, request.expected_season - 1, "end_offseason", request.seed)
+        operation_id = self.start(league_id, action, request)
+        if checkpoint is not None and action == "regular":
+            with self.factory() as session:
+                league = session.get(League, league_id)
+                phase = "founding" if request.expected_season == 1 else "season_start"
+                available = checkpoint.boundary_available(session, league, request.expected_season, phase)
+            if available:
+                checkpoint.create(league_id, request.expected_season, phase, request.seed)
+        result = self.execute(league_id, action, operation_id)
+        if checkpoint is not None and result.status == "complete":
+            phase = "end_regular" if action == "regular" else "end_playoffs"
+            with self.factory() as session:
+                available = checkpoint.boundary_available(session, session.get(League, league_id), result.season, phase)
+            if available:
+                checkpoint.create(league_id, result.season, phase, request.seed)
+        return result
+
+    def execute(self, league_id: int, action: str, operation_id: int) -> LeagueOperation:
+        while True:
+            try:
+                with self.factory() as session, write_transaction(session):
+                    operation = session.get(LeagueOperation, operation_id)
+                    if operation.status == "complete":
+                        return operation
+                    league = session.get(League, league_id)
+                    season = self.season(session, league_id, operation.season)
+                    if action == "regular":
+                        game = session.scalar(select(SeasonGame).where(SeasonGame.season_id == season.id, SeasonGame.competition == "regular", SeasonGame.played_at.is_(None)).order_by(SeasonGame.game_number))
+                    else:
+                        game = self.next_playoff_game(session, season)
+                    if game is not None:
+                        self.play(session, league, season, game)
+                        operation.status = "running"
+                        operation.result = {"last_game_id": game.id}
+                    else:
+                        games = self.completed_games(session, season.id, action)
+                        issues = validate_season(self.season_team_ids(session, season.id), games) if action == "regular" else []
+                        if issues:
+                            raise DomainError("; ".join(issues))
+                        season.status = "regular_complete" if action == "regular" else "playoffs_complete"
+                        operation.status = "complete"
+                        operation.result = {"games_completed": len(games), "season_id": season.id, "champion_franchise_id": season.champion_franchise_id}
+                        record_activity(session, "phase_complete", f"Season {season.season} {action} completed and is ready for review.", league=league)
+                        return operation
+            except DomainError as error:
+                with self.factory() as session, write_transaction(session):
+                    operation = session.get(LeagueOperation, operation_id)
+                    if operation.status == "complete":
+                        return operation
+                    operation.status = "blocked"
+                    operation.result = {"message": error.message}
+                    return operation

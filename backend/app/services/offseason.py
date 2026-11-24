@@ -1,0 +1,331 @@
+from datetime import date
+from pathlib import Path
+
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.models import DevelopmentReview, DraftProspect, DraftSelection, Franchise, GeneralManager, GeneralManagerTenure, GoalieAttributes, League, LeagueOperation, LeagueRulesVersion, Player, PlayerAttributes, PlayerGameStatistics, PlayerInjury, RosterMembership, SeasonGame
+from app.schemas import PlayerCreate
+from app.schemas.seasons import RunPhase
+from app.schemas.transactions import DevelopmentApproval, DevelopmentBatch, DraftPickRequest, FreeAgentSigning, PlayerRelease, ProspectApproval, ProspectCreate
+from app.services.activity import record_activity
+from app.services.checkpoints import CheckpointService
+from app.services.league import DomainError, LeagueService, identity, write_transaction
+from app.services.seasons import SeasonService
+from app.simulation.development import development_proposal
+from app.simulation.policy import GOALIE_ATTRIBUTES, SKATER_ATTRIBUTES, RulesProposal, game_seed
+from app.simulation.standings import aggregate_players, standings
+
+
+class OffseasonService:
+    def __init__(self, session: Session):
+        self.session = session
+        self.leagues = LeagueService(session)
+
+    def league(self, league_id: int) -> League:
+        league = self.leagues.require(League, league_id)
+        if league.current_phase != "offseason":
+            raise DomainError("This operation is only available during the offseason")
+        return league
+
+    def operation(self, league: League) -> LeagueOperation:
+        operation = self.session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league.id, LeagueOperation.season == league.current_season, LeagueOperation.action == "offseason"))
+        if not operation:
+            raise DomainError("Open the offseason before reviewing development or drafting")
+        return operation
+
+    def begin(self, league_id: int, request: RunPhase) -> LeagueOperation:
+        with write_transaction(self.session):
+            league = self.leagues.require(League, league_id)
+            existing = self.session.scalar(select(LeagueOperation).where(LeagueOperation.request_key == str(request.request_key)))
+            if existing:
+                if (existing.league_id, existing.season, existing.action) != (league_id, request.expected_season, "offseason"):
+                    raise DomainError("Request key belongs to another operation")
+                return existing
+            if league.current_season != request.expected_season:
+                raise DomainError("League season changed. Refresh before proceeding.")
+            previous = self.session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league.id, LeagueOperation.season == league.current_season, LeagueOperation.action == "offseason"))
+            if previous:
+                return previous
+            season = SeasonService.season(self.session, league_id, league.current_season)
+            if season.status != "playoffs_complete":
+                raise DomainError("Complete and review the playoffs before opening the offseason")
+            league.current_phase = "offseason"
+            operation = LeagueOperation(league_id=league.id, season=league.current_season, action="offseason", request_key=str(request.request_key), result={"stage": "rules_review"})
+            self.session.add(operation)
+            record_activity(self.session, "offseason_opened", f"Season {league.current_season} offseason opened. Review next-season rules before preparing development.", league=league)
+        return operation
+
+    def prepare_development(self, league_id: int) -> list[DevelopmentReview]:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            operation = self.operation(league)
+            season = SeasonService.season(self.session, league_id, league.current_season)
+            existing = list(self.session.scalars(select(DevelopmentReview).where(DevelopmentReview.season_id == season.id).order_by(DevelopmentReview.id)))
+            if operation.result.get("stage") != "rules_review":
+                return existing
+            rules = self.session.scalar(select(LeagueRulesVersion).where(LeagueRulesVersion.league_id == league.id, LeagueRulesVersion.status == "approved").order_by(LeagueRulesVersion.version.desc()))
+            if not rules:
+                raise DomainError("Approve next-season rules before preparing development")
+            policy = RulesProposal.from_payload(rules.proposal)
+            history_ids = select(RosterMembership.player_id).join(Franchise).where(Franchise.league_id == league.id)
+            players = list(self.session.scalars(select(Player).where(Player.id.in_(history_ids), Player.career_status == "active").order_by(Player.id)))
+            games = SeasonService.completed_games(self.session, season.id) + SeasonService.completed_games(self.session, season.id, "playoffs")
+            statistics = {row["player_id"]: row for row in aggregate_players(games)}
+            success = {row["franchise_id"]: row["points"] / max(1, 2 * row["games"]) for row in standings(SeasonService.season_team_ids(self.session, season.id), SeasonService.completed_games(self.session, season.id))}
+            participation = self.session.execute(select(PlayerGameStatistics.player_id, PlayerGameStatistics.franchise_id, func.count()).join(SeasonGame).where(SeasonGame.season_id == season.id).group_by(PlayerGameStatistics.player_id, PlayerGameStatistics.franchise_id)).all()
+            primary_teams = {}
+            for player_id, team_id, count in sorted(participation, key=lambda row: (-row[2], row[1])):
+                primary_teams.setdefault(player_id, team_id)
+            for player in players:
+                attributes = next((a for a in player.attributes if a.season == season.season), None)
+                goalie = next((a for a in player.goalie_attributes if a.season == season.season), None)
+                if not attributes:
+                    raise DomainError(f"{player.name} is missing current-season rating history")
+                team_id = primary_teams.get(player.id)
+                gm = self.session.scalar(select(GeneralManager).where(GeneralManager.current_franchise_id == team_id, GeneralManager.job_status == "active")) if team_id else None
+                proposal = development_proposal(player.primary_position, {key: getattr(attributes, key) for key in SKATER_ATTRIBUTES}, {key: getattr(goalie, key) for key in GOALIE_ATTRIBUTES} if goalie else {}, player.overall_rating, player.potential_rating, player.league_experience, int(statistics.get(player.id, {}).get("games", 0)), policy, game_seed(season.random_seed, f"development-{player.id}"), player.morale, player.consistency, player.injury_proneness, success.get(team_id, .5), gm.attributes.player_development if gm else 50)
+                proposal |= {"rules_id": rules.id, "rules_fingerprint": rules.fingerprint, "previous_overall": player.overall_rating, "next_season": league.current_season + 1}
+                self.session.add(DevelopmentReview(season_id=season.id, player_id=player.id, proposal=proposal))
+            operation.result = {"stage": "development_review", "rules_id": rules.id}
+            season.status = "offseason_running"
+            record_activity(self.session, "development_prepared", f"Prepared {len(players)} reviewable development/retirement proposals for season {league.current_season + 1}.", league=league)
+            self.session.flush()
+            return list(self.session.scalars(select(DevelopmentReview).where(DevelopmentReview.season_id == season.id).order_by(DevelopmentReview.id)))
+
+    def approve_development(self, league_id: int, review_id: int, request: DevelopmentApproval) -> DevelopmentReview:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            season = SeasonService.season(self.session, league_id, league.current_season)
+            review = self.leagues.require(DevelopmentReview, review_id)
+            if review.season_id != season.id:
+                raise DomainError("Development review not found in this offseason", 404)
+            if review.status == "approved":
+                if review.proposal["retire"] != request.retire:
+                    raise DomainError("This review was already approved with a different retirement decision")
+                return review
+            review.proposal = review.proposal | {"retire": request.retire}
+            review.status = "approved"
+            player = self.leagues.require(Player, review.player_id)
+            record_activity(self.session, "development_approved", f"The commissioner approved {player.name}'s next-season development and retirement decision.", league=league, player_id=player.id)
+        return review
+
+    def draft_order(self, league: League) -> list[int]:
+        season = SeasonService.season(self.session, league.id, league.current_season)
+        return [row["franchise_id"] for row in reversed(standings(SeasonService.season_team_ids(self.session, season.id), SeasonService.completed_games(self.session, season.id)))]
+
+    def approve_development_batch(self, league_id: int, request: DevelopmentBatch) -> list[DevelopmentReview]:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            season = SeasonService.season(self.session, league_id, league.current_season)
+            reviews = list(self.session.scalars(select(DevelopmentReview).where(DevelopmentReview.season_id == season.id).order_by(DevelopmentReview.id)))
+            requested = {entry.review_id: entry.retire for entry in request.reviews}
+            if set(requested) != {review.id for review in reviews}:
+                raise DomainError("The development review set changed. Refresh before batch approval.")
+            changed = 0
+            for review in reviews:
+                if review.status == "approved":
+                    if review.proposal["retire"] != requested[review.id]:
+                        raise DomainError("An already-approved retirement decision cannot be silently changed")
+                    continue
+                review.proposal = review.proposal | {"retire": requested[review.id]}
+                review.status = "approved"
+                changed += 1
+            if changed:
+                record_activity(self.session, "development_approved", f"The commissioner reviewed and approved {changed} next-season development and retirement decisions as a batch.", league=league)
+        return reviews
+
+    def create_prospect(self, league_id: int, request: ProspectCreate) -> DraftProspect:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            if self.operation(league).result.get("stage") == "rules_review":
+                raise DomainError("Prepare development to freeze next-season rules before adding prospects")
+            team = self.leagues.require(Franchise, request.eligible_franchise_id)
+            if team.league_id != league.id or not team.active:
+                raise DomainError("Eligible franchise must be active in this league", 422)
+            profile = request.profile
+            if profile.character_universe.casefold() != team.character_universe.casefold():
+                raise DomainError("Draft prospects must come from the selecting franchise's universe", 422)
+            if profile.career_status != "active" or profile.league_experience != 0 or profile.franchise_id is not None:
+                raise DomainError("A new prospect must be an unassigned rookie character", 422)
+            key = identity(profile.name, profile.character_universe)
+            if self.session.scalar(select(Player.id).where(Player.identity_key == key)) or self.session.scalar(select(GeneralManager.id).where(GeneralManager.identity_key == key, GeneralManager.job_status == "active")):
+                raise DomainError("This character already has a player career or active executive role")
+            if " ".join(profile.name.casefold().split()) == "wayne gretzky":
+                raise DomainError("The grandfathered Gretzky exception requires imported established history; it cannot enter through a new draft", 422)
+            values = profile.model_dump(mode="json")
+            values["attributes"]["season"] = league.current_season + 1
+            if values.get("goalie_attributes"):
+                values["goalie_attributes"]["season"] = league.current_season + 1
+            prospect = DraftProspect(league_id=league.id, season=league.current_season + 1, eligible_franchise_id=team.id, identity_key=key, profile=values)
+            self.session.add(prospect)
+            record_activity(self.session, "prospect_proposed", f"{profile.name} was proposed for {team.name}'s eligible draft pool; commissioner approval is pending.", league=league, franchise_id=team.id)
+        return prospect
+
+    def approve_prospect(self, league_id: int, prospect_id: int, request: ProspectApproval) -> DraftProspect:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            prospect = self.leagues.require(DraftProspect, prospect_id)
+            if prospect.league_id != league.id or prospect.season != league.current_season + 1:
+                raise DomainError("Prospect not found in the current draft", 404)
+            if prospect.status == "proposed":
+                prospect.status = "approved"
+                prospect.approval_notes = request.notes
+                record_activity(self.session, "prospect_approved", f"The commissioner approved {prospect.profile['name']}'s character eligibility and ratings for the draft.", league=league, franchise_id=prospect.eligible_franchise_id)
+        return prospect
+
+    def pick(self, league_id: int, request: DraftPickRequest) -> DraftSelection:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            prospect = self.leagues.require(DraftProspect, request.prospect_id)
+            existing = self.session.scalar(select(DraftSelection).where(DraftSelection.prospect_id == prospect.id))
+            if existing:
+                if existing.league_id == league.id and existing.season == league.current_season + 1 and existing.selection_number == request.expected_selection_number:
+                    return existing
+                raise DomainError("This prospect was already selected")
+            if prospect.league_id != league.id or prospect.season != league.current_season + 1 or prospect.status != "approved":
+                raise DomainError("Choose a commissioner-approved prospect in the current draft")
+            selections = self.session.scalars(select(DraftSelection).where(DraftSelection.league_id == league.id, DraftSelection.season == league.current_season + 1)).all()
+            number = len(selections) + 1
+            if number != request.expected_selection_number or number > 16:
+                raise DomainError("Draft order changed. Refresh before selecting.")
+            team_id = self.draft_order(league)[number - 1]
+            if team_id != prospect.eligible_franchise_id:
+                raise DomainError("This prospect does not belong to the current selecting franchise's eligible pool")
+            if len(self.leagues.repo.roster(team_id)) >= 9:
+                raise DomainError("Release an established player to make room before drafting")
+            profile = PlayerCreate(**prospect.profile)
+            values = profile.model_dump(exclude={"attributes", "goalie_attributes", "franchise_id", "assigned_position"})
+            if self.session.scalar(select(Player.id).where(Player.identity_key == prospect.identity_key)):
+                raise DomainError("This character already has a canonical player identity")
+            player = Player(**values, identity_key=prospect.identity_key)
+            self.session.add(player)
+            self.session.flush()
+            player.attributes.append(PlayerAttributes(**profile.attributes.model_dump(), overall_rating=profile.overall_rating, potential_rating=profile.potential_rating, morale=profile.morale, consistency=profile.consistency, injury_proneness=profile.injury_proneness))
+            if profile.goalie_attributes:
+                player.goalie_attributes.append(GoalieAttributes(**profile.goalie_attributes.model_dump()))
+            self.leagues.validate_roster_position(player, request.assigned_position, league.current_season + 1)
+            self.session.add(RosterMembership(player_id=player.id, franchise_id=team_id, season=league.current_season + 1, assigned_position=request.assigned_position))
+            selection = DraftSelection(league_id=league.id, season=league.current_season + 1, selection_number=number, franchise_id=team_id, prospect_id=prospect.id, player_id=player.id, ratings_at_selection=prospect.profile)
+            self.session.add(selection)
+            prospect.status = "selected"
+            record_activity(self.session, "draft_selected", f"{profile.name} was selected at pick {number} for season {league.current_season + 1}.", league=league, franchise_id=team_id, player_id=player.id)
+        return selection
+
+    def sign(self, league_id: int, request: FreeAgentSigning) -> Player:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            team = self.leagues.require(Franchise, request.franchise_id)
+            player = self.leagues.require(Player, request.player_id)
+            if team.league_id != league.id or not team.active or player.career_status != "active":
+                raise DomainError("Signing requires an active franchise and playing career in this league")
+            established = self.session.scalar(select(RosterMembership.id).join(Franchise).where(RosterMembership.player_id == player.id, Franchise.league_id == league.id))
+            if not established:
+                raise DomainError("Free agency is restricted to established league players; new characters must enter through the draft")
+            current = self.session.scalar(select(RosterMembership).where(RosterMembership.player_id == player.id, RosterMembership.end_date.is_(None)))
+            if current:
+                if current.franchise_id == team.id and current.assigned_position == request.assigned_position:
+                    return player
+                raise DomainError("This player already has a current franchise")
+            if len(self.leagues.repo.roster(team.id)) >= 9:
+                raise DomainError("The active roster is full")
+            rating_season = league.current_season + 1 if any(a.season == league.current_season + 1 for a in player.attributes) else league.current_season
+            self.leagues.validate_roster_position(player, request.assigned_position, rating_season)
+            self.session.add(RosterMembership(player_id=player.id, franchise_id=team.id, season=rating_season, assigned_position=request.assigned_position))
+            record_activity(self.session, "free_agent_signed", f"{player.name} signed with {team.name} as an established free agent.", league=league, franchise_id=team.id, player_id=player.id)
+        return player
+
+    def release(self, league_id: int, request: PlayerRelease) -> Player:
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            player = self.leagues.require(Player, request.player_id)
+            membership = self.leagues.require(RosterMembership, request.expected_membership_id)
+            team = self.leagues.require(Franchise, membership.franchise_id)
+            if membership.player_id != player.id or team.league_id != league.id or membership.end_date is not None:
+                raise DomainError("Player affiliation changed. Refresh before releasing.")
+            membership.end_date = date.today()
+            membership.roster_status = "inactive"
+            record_activity(self.session, "roster_released", f"{player.name} was released by {team.name} into established-player free agency.", league=league, franchise_id=team.id, player_id=player.id)
+        return player
+
+    def advance(self, league_id: int, request: RunPhase) -> LeagueOperation:
+        with write_transaction(self.session):
+            existing = self.session.scalar(select(LeagueOperation).where(LeagueOperation.request_key == str(request.request_key)))
+            if existing:
+                if (existing.league_id, existing.season, existing.action) != (league_id, request.expected_season, "advance"):
+                    raise DomainError("Request key belongs to another operation")
+                return existing
+            league = self.league(league_id)
+            if league.current_season != request.expected_season:
+                raise DomainError("League season changed. Refresh before advancing.")
+            season = SeasonService.season(self.session, league.id, league.current_season)
+            offseason = self.operation(league)
+            if offseason.result.get("stage") == "rules_review":
+                raise DomainError("Prepare and approve development before advancing")
+            reviews = list(self.session.scalars(select(DevelopmentReview).where(DevelopmentReview.season_id == season.id)))
+            if any(review.status != "approved" for review in reviews):
+                raise DomainError("Approve every development/retirement proposal before advancing")
+            picks = list(self.session.scalars(select(DraftSelection).where(DraftSelection.league_id == league.id, DraftSelection.season == league.current_season + 1)))
+            if len(picks) != 16:
+                raise DomainError("Every franchise must select its one new character before advancing")
+            teams = SeasonService.teams(self.session, league.id)
+            conferences = {team.conference for team in teams}
+            if len(teams) != 16 or len(conferences) != 2 or any(sum(team.conference == conference for team in teams) != 8 for conference in conferences):
+                raise DomainError("The next season requires sixteen active franchises in two conferences of eight")
+            next_season = league.current_season + 1
+            for review in reviews:
+                player = self.leagues.require(Player, review.player_id)
+                if player.career_status == "retired":
+                    continue
+                proposal = review.proposal
+                player.league_experience = proposal["league_experience"]
+                if proposal["retire"]:
+                    player.career_status = "retired"
+                    for membership in self.session.scalars(select(RosterMembership).where(RosterMembership.player_id == player.id, RosterMembership.end_date.is_(None))):
+                        membership.end_date = date.today()
+                        membership.roster_status = "inactive"
+                    record_activity(self.session, "player_retired", f"{player.name}'s permanent retirement took effect after commissioner review.", league=league, player_id=player.id)
+                    continue
+                player.overall_rating = proposal["overall_rating"]
+                player.potential_rating = proposal["potential_rating"]
+                context = proposal.get("season_context", {"morale": player.morale, "consistency": player.consistency, "injury_proneness": player.injury_proneness})
+                for key, value in context.items():
+                    setattr(player, key, value)
+                player.attributes.append(PlayerAttributes(season=next_season, overall_rating=player.overall_rating, potential_rating=player.potential_rating, **proposal["attributes"], **context))
+                if proposal["goalie_attributes"]:
+                    player.goalie_attributes.append(GoalieAttributes(season=next_season, **proposal["goalie_attributes"]))
+            memberships = list(self.session.scalars(select(RosterMembership).join(Franchise).where(Franchise.league_id == league.id, RosterMembership.end_date.is_(None))))
+            for membership in memberships:
+                if membership.season < next_season:
+                    membership.end_date = date.today()
+                    membership.roster_status = "inactive"
+            self.session.flush()
+            for membership in memberships:
+                if membership.season < next_season:
+                    player = self.leagues.require(Player, membership.player_id)
+                    if player.career_status == "active":
+                        self.session.add(RosterMembership(player_id=player.id, franchise_id=membership.franchise_id, season=next_season, assigned_position=membership.assigned_position))
+            for injury in self.session.scalars(select(PlayerInjury).where(PlayerInjury.season_id == season.id, PlayerInjury.remaining_games > 0)):
+                injury.remaining_games = 0
+            times = self.session.execute(select(func.min(SeasonGame.played_at), func.max(SeasonGame.played_at)).where(SeasonGame.season_id == season.id, SeasonGame.played_at.is_not(None))).one()
+            if times[0] and times[1]:
+                gm_ids = set(self.session.scalars(select(GeneralManagerTenure.gm_id).join(Franchise).where(Franchise.league_id == league.id, GeneralManagerTenure.started_at <= times[1], or_(GeneralManagerTenure.ended_at.is_(None), GeneralManagerTenure.ended_at >= times[0]))))
+                for gm_id in gm_ids:
+                    self.session.get(GeneralManager, gm_id).executive_experience += 1
+            self.session.flush()
+            # Require complete next-season lineups and GMs before committing any
+            # historical change; all review applications roll back on failure.
+            for team in SeasonService.teams(self.session, league.id):
+                roster = self.leagues.repo.roster(team.id)
+                if len(roster) > 9 or set(("C", "LW", "RW", "LD", "RD", "G")) - {member.assigned_position for member in roster}:
+                    raise DomainError(f"Complete {team.name}'s next-season starting lineup before advancing")
+                if not self.session.scalar(select(GeneralManager.id).where(GeneralManager.current_franchise_id == team.id, GeneralManager.job_status == "active")):
+                    raise DomainError(f"{team.name} requires an active GM")
+            operation = LeagueOperation(league_id=league.id, season=league.current_season, action="advance", request_key=str(request.request_key), status="complete", result={"next_season": next_season})
+            self.session.add(operation)
+            offseason.status = "complete"
+            offseason.result = offseason.result | {"stage": "complete"}
+            season.status = "offseason_complete"
+            league.current_season = next_season
+            record_activity(self.session, "season_advanced", f"Offseason review and draft completed. Season {next_season} is ready; no games were simulated automatically.", league=league)
+        return operation
