@@ -39,6 +39,8 @@ export const api = {
   franchises: (leagueId?: number) => all<Franchise>(`/franchises${leagueId ? `?league_id=${leagueId}` : ''}`),
   franchise: (id: string) => request<Franchise>(`/franchises/${id}`),
   createFranchise: (value: FranchiseInput) => post<Franchise>('/franchises', value),
+  patchFranchise: (id: number, value: Partial<Pick<FranchiseInput, 'conference' | 'name' | 'abbreviation' | 'description' | 'primary_color' | 'secondary_color' | 'active'>>) => request<Franchise>(`/franchises/${id}`, {method: 'PATCH', body: JSON.stringify(value)}),
+  deleteFranchise: (id: number) => request<{deleted: boolean; id: number}>(`/franchises/${id}`, {method: 'DELETE'}),
   roster: (id: string) => request<Membership[]>(`/franchises/${id}/roster`),
   rosterHistory: (kind: 'franchises' | 'players', id: string) => all<Membership>(`/${kind}/${id}/roster-history`),
   updateLineup: (id: number, assignments: LineupEntry[]) => request<Membership[]>(`/franchises/${id}/lineup`, {method: 'PUT', body: JSON.stringify({assignments})}),
@@ -54,6 +56,7 @@ export const api = {
   appointGM: (id: number, input: GMAppointmentInput) => request<GMAppointmentResult>(`/franchises/${id}/general-manager`, {method: 'PUT', body: JSON.stringify(input)}),
   activity: (scope: 'leagues' | 'franchises', id: number, offset = 0, limit = 5) => request<Activity[]>(`/${scope}/${id}/activity?offset=${offset}&limit=${limit}`),
   validation: (id: number) => request<ValidationReport>(`/leagues/${id}/validation`),
+  assignDefaultConferences: (id: number) => request<{assigned: number; conferences: string[]; counts: Record<string, number>}>(`/leagues/${id}/conferences/assign-defaults`, {method: 'POST'}),
   summary: (id: number) => request<Summary>(`/leagues/${id}/summary`),
 }
 

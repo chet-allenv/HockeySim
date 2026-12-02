@@ -209,7 +209,7 @@ class CommissionerActivity(Base):
     __table_args__ = (CheckConstraint("season IS NULL OR season >= 1"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     league_id: Mapped[int | None] = mapped_column(ForeignKey("leagues.id"), index=True)
-    franchise_id: Mapped[int | None] = mapped_column(ForeignKey("franchises.id"), index=True)
+    franchise_id: Mapped[int | None] = mapped_column(ForeignKey("franchises.id", ondelete="SET NULL"), index=True)
     player_id: Mapped[int | None] = mapped_column(ForeignKey("players.id"))
     gm_id: Mapped[int | None] = mapped_column(ForeignKey("general_managers.id"))
     season: Mapped[int | None] = mapped_column(Integer)

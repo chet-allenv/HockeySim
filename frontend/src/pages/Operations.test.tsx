@@ -22,10 +22,20 @@ function page(content: React.ReactNode, path = '/') {
 }
 
 test('unconfigured AI disables generation and never creates a request on page load', async () => {
-  const fetcher = mockAPI(url => url.endsWith('/ai/status') ? {configured: false, model: null} : undefined)
+  const fetcher = mockAPI(url => url.endsWith('/ai/status') ? {
+    configured: false,
+    provider: 'none',
+    chatgpt: {session: {status: 'unavailable', sharing: false}, models: []},
+    model: null,
+    daily_calls: 0,
+    daily_call_limit: 1000,
+    reserved_tokens_today: 0,
+    daily_token_budget: 10000000,
+    note: 'AI is not configured.',
+  } : undefined)
   page(<AIStudio/>)
   expect(await screen.findByText('AI is unconfigured')).toBeInTheDocument()
-  expect(screen.getByRole('button', {name: 'Generate draft with configured AI model'})).toBeDisabled()
+  expect(screen.getByRole('button', {name: 'Generate draft'})).toBeDisabled()
   expect(fetcher.mock.calls.every(([, options]) => !options?.method || options.method === 'GET')).toBe(true)
 })
 
@@ -45,11 +55,11 @@ test('rules approval requires every review checkbox and a successful saved calib
 })
 
 test('season centre presents separate explicit phase controls without advancing on load', async () => {
-  const fetcher = mockAPI()
+  const fetcher = mockAPI(url => url.endsWith('/validation') ? {ready: true} : undefined)
   page(<Season/>)
   expect(await screen.findByText('The season is waiting.')).toBeInTheDocument()
   expect(screen.getByRole('button', {name: 'Run / resume regular season'})).toBeEnabled()
-  expect(screen.getByRole('button', {name: 'Run / resume playoffs'})).toBeEnabled()
+  expect(screen.getByRole('button', {name: 'Run / resume playoffs'})).toBeDisabled()
   expect(fetcher.mock.calls.every(([, options]) => !options?.method || options.method === 'GET')).toBe(true)
 })
 

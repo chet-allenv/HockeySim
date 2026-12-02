@@ -49,7 +49,7 @@ class FranchiseCreate(Schema):
     league_id: int = Field(gt=0)
     name: Name
     abbreviation: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[A-Z0-9]{2,5}$")]
-    conference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+    conference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] | None = None
     character_universe: Name
     description: str = Field(default="", max_length=3000)
     logo_path: str | None = Field(default=None, max_length=500)
@@ -57,6 +57,11 @@ class FranchiseCreate(Schema):
     secondary_color: Color = "#E5B65A"
     founding_season: int = Field(default=1, ge=1)
     active: bool = True
+
+    @field_validator("conference", mode="before")
+    @classmethod
+    def unassigned_conference(cls, value):
+        return None if value == "" else value
 
     @field_validator("logo_path")
     @classmethod
@@ -67,6 +72,7 @@ class FranchiseCreate(Schema):
 class FranchisePatch(Schema):
     name: Name | None = None
     abbreviation: Annotated[str, StringConstraints(pattern=r"^[A-Z0-9]{2,5}$")] | None = None
+    conference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] | None = None
     description: str | None = Field(default=None, max_length=3000)
     logo_path: str | None = Field(default=None, max_length=500)
     primary_color: Color | None = None

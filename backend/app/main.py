@@ -45,7 +45,7 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
     application.state.settings = settings
     application.state.engine = make_engine(database_url or settings.database_url)
     application.state.session_factory = sessionmaker(application.state.engine, expire_on_commit=False)
-    application.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["GET", "POST", "PATCH", "PUT"], allow_headers=["Content-Type"])
+    application.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"], allow_headers=["Content-Type"])
     application.mount("/portraits", StaticFiles(directory=portraits), name="portraits")
     application.include_router(router)
     application.include_router(seasons_router)

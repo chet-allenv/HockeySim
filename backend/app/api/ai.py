@@ -19,6 +19,15 @@ def ai_status(league_id: int, request: Request):
     return service(request).status(league_id)
 
 
+@router.post("/leagues/{league_id}/ai/chatgpt/{action}")
+def chatgpt_action(league_id: int, action: str, request: Request, db: DB):
+    if action not in ("sign-in", "disconnect"):
+        from app.services.league import DomainError
+        raise DomainError("Unsupported ChatGPT connection action", 404)
+    LeagueService(db).require(League, league_id)
+    return service(request).chatgpt_action(action)
+
+
 @router.post("/leagues/{league_id}/ai/requests")
 def ai_request(league_id: int, data: AIRequest, request: Request):
     return service(request).generate(league_id, data)
@@ -38,8 +47,20 @@ def approve_story(league_id: int, usage_id: int, data: StoryApproval, request: R
     return {"id": story.id, "season": story.season, "usage_id": story.usage_id, "title": story.title, "body": story.body, "created_at": story.created_at, "source": "Commissioner-reviewed AI-assisted draft"}
 
 
+@router.post("/leagues/{league_id}/ai/requests/{usage_id}/approve-founding-rosters")
+def approve_founding_rosters(league_id: int, usage_id: int, request: Request):
+    return service(request).approve_founding_rosters(league_id, usage_id)
+
+
 @router.get("/leagues/{league_id}/stories")
 def league_stories(league_id: int, db: DB, offset: Offset = 0, limit: Limit = 50):
     LeagueService(db).require(League, league_id)
     stories = db.scalars(select(LeagueStory).where(LeagueStory.league_id == league_id).order_by(LeagueStory.id.desc()).offset(offset).limit(limit)).all()
-    return [{"id": story.id, "season": story.season, "usage_id": story.usage_id, "title": story.title, "body": story.body, "created_at": story.created_at, "source": "Commissioner-reviewed AI-assisted draft"} for story in stories]
+    usage = {item.id: item.result or {} for item in db.scalars(select(AIUsageRecord).where(AIUsageRecord.id.in_([story.usage_id for story in stories]))).all()}
+    return [{"id": story.id, "season": story.season, "usage_id": story.usage_id, "title": story.title, "body": story.body, "created_at": story.created_at, "source": "AI recap from recorded league results" if usage.get(story.usage_id, {}).get("auto_archived") else "Commissioner-reviewed AI-assisted draft"} for story in stories]
+
+
+@router.post("/leagues/{league_id}/stories/generate-season-recap")
+def generate_season_recap(league_id: int, request: Request):
+    story = service(request).generate_season_story(league_id)
+    return {"id": story.id, "season": story.season, "usage_id": story.usage_id, "title": story.title, "body": story.body, "created_at": story.created_at, "source": "AI recap grounded in recorded league results"}

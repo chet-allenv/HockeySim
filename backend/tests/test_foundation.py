@@ -52,6 +52,48 @@ def test_franchise_create_update_and_summary(client, franchise, league):
     assert summary == {"franchise_count": 1, "active_player_count": 0, "assigned_gm_count": 0}
 
 
+def test_franchise_can_be_created_unassigned_then_assigned(client, league):
+    created = client.post("/api/v1/franchises", json={"league_id": league["id"], "name": "Pending Team", "abbreviation": "PND", "character_universe": "Original"})
+    assert created.status_code == 201, created.text
+    assert created.json()["conference"] is None
+    assigned = client.patch(f"/api/v1/franchises/{created.json()['id']}", json={"conference": "North"})
+    assert assigned.status_code == 200, assigned.text
+    assert assigned.json()["conference"] == "North"
+
+
+def test_empty_franchise_can_be_deleted_and_activity_is_preserved(client, franchise):
+    deleted = client.delete(f"/api/v1/franchises/{franchise['id']}")
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json() == {"deleted": True, "id": franchise["id"]}
+    assert client.get(f"/api/v1/franchises/{franchise['id']}").status_code == 404
+    events = client.get("/api/v1/activity").json()
+    created_event = next(event for event in events if event["event_type"] == "franchise_created")
+    assert created_event["franchise_id"] is None
+    assert any(event["event_type"] == "franchise_deleted" for event in events)
+
+
+def test_franchise_with_roster_history_cannot_be_deleted(client, franchise):
+    assigned = client.post("/api/v1/players", json=player_payload(franchise_id=franchise["id"], assigned_position="C"))
+    assert assigned.status_code == 201, assigned.text
+    deleted = client.delete(f"/api/v1/franchises/{franchise['id']}")
+    assert deleted.status_code == 409
+    assert client.get(f"/api/v1/franchises/{franchise['id']}").status_code == 200
+
+
+def test_balanced_conference_defaults_preserve_existing_assignments(client, league, franchise):
+    for number in range(1, 16):
+        response = client.post("/api/v1/franchises", json={"league_id": league["id"], "name": f"Balanced {number}", "abbreviation": f"B{number:02d}", "conference": None, "character_universe": f"Universe {number}"})
+        assert response.status_code == 201, response.text
+    response = client.post(f"/api/v1/leagues/{league['id']}/conferences/assign-defaults")
+    assert response.status_code == 200, response.text
+    teams = client.get(f"/api/v1/franchises?league_id={league['id']}").json()
+    counts = {}
+    for team in teams:
+        counts[team["conference"]] = counts.get(team["conference"], 0) + 1
+    assert sorted(counts.values()) == [8, 8]
+    assert next(team for team in teams if team["id"] == franchise["id"])["conference"] == "Test East"
+
+
 def test_player_ratings_persist_and_identity_is_normalized(client, franchise):
     response = client.post("/api/v1/players", json=player_payload(franchise_id=franchise["id"], assigned_position="C"))
     assert response.status_code == 201, response.text

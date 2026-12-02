@@ -1,10 +1,12 @@
 ﻿# Crossover Hockey League 2.0
 
-A local commissioner application for fictional crossover hockey management. It includes event-based seasons and playoffs, offseason development, annual drafts, established free agency, deterministic GM agents and trades, optional AI drafts, historical records, Excel exports, portraits and verified recovery checkpoints. SQLite is authoritative. No cloud service or API key is required.
+A local commissioner application for fictional crossover hockey management. It includes event-based seasons and playoffs, offseason development, annual drafts, established free agency, deterministic GM agents and trades, optional AI drafts, historical records, Excel exports, portraits and verified recovery checkpoints. SQLite is authoritative. League management runs locally; optional AI can connect to ChatGPT or the OpenAI API.
 
 Unresolved league choices remain proposals for commissioner review. No real franchises, characters or results are seeded. See docs/LEAGUE_RULES.md.
 
 ## Run the installed checkout
+
+On Windows, double-click [Run-HockeySim.bat](Run-HockeySim.bat) to build and launch the local app. The launcher starts the required services in separate PowerShell windows. See [docs/CHATGPT_SETUP.md](docs/CHATGPT_SETUP.md) for details.
 
 The repository is in HockeySim; the parent hockeysim directory has no package.json. Run commands from the correct project directories.
 
@@ -45,7 +47,7 @@ Create the approved sixteen franchises, conferences, GMs and founding rosters. I
 
 Career history, champions, season records, awards, roster intervals and GM tenures preserve canonical IDs. The 22-sheet workbook derives from SQLite. Checkpoints create verified SQLite, matching Excel, and local portrait archives. Restore creates an independent fork and provides CHL_DATA_DIR activation instructions without overwriting the live database. See docs/DATABASE.md.
 
-Optional AI requires OPENAI_API_KEY and CHL_AI_MODEL in the backend environment. Explicit structured requests have bounded retries, timeouts and budgets; drafts require commissioner review. No AI calls run automatically.
+Optional AI can use a local Sign in with ChatGPT connection (no API key) or the OpenAI API with OPENAI_API_KEY and CHL_AI_MODEL. ChatGPT setup is documented in [docs/CHATGPT_SETUP.md](docs/CHATGPT_SETUP.md). Explicit structured requests have bounded budgets; drafts require commissioner review. No AI calls run automatically.
 
 ## Validation
 

@@ -19,3 +19,4 @@ coverage/
 *.assets.zip
 .DS_Store
 .runtime/
+chatgpt-runtime/.env

@@ -2,7 +2,7 @@ from fastapi import APIRouter, Query, Request
 from sqlalchemy import select
 
 from app.api.routes import DB
-from app.models import DevelopmentReview, DraftProspect, DraftSelection, Franchise, League, LeagueSeason, Player, RosterMembership
+from app.models import DevelopmentReview, DraftProspect, DraftSelection, Franchise, League, LeagueOperation, LeagueSeason, Player, RosterMembership
 from app.repositories.directory import DirectoryRepository
 from app.schemas import PlayerOut
 from app.schemas.seasons import OperationOut, RunPhase
@@ -12,8 +12,92 @@ from app.services.league import DomainError, LeagueService
 from app.services.offseason import OffseasonService
 from app.services.seasons import SeasonService
 from app.simulation.standings import standings
+from app.schemas.ai import AIRequest
+from app.services.optional_ai import OptionalAIService
+from app.services.trades import TradeService
+from app.services.activity import record_activity
 
 router = APIRouter(prefix="/api/v1")
+
+
+@router.post("/leagues/{league_id}/offseason/automate")
+def automate_offseason(league_id: int, data: RunPhase, request: Request):
+    factory = request.app.state.session_factory
+    with factory() as session:
+        league = LeagueService(session).require(League, league_id)
+        operation = session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league_id, LeagueOperation.season == data.expected_season, LeagueOperation.action == "offseason"))
+        if league.current_season != data.expected_season or league.current_phase != "offseason" or not operation:
+            raise DomainError("Open the current offseason before running its automation")
+        advanced = session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league_id, LeagueOperation.season == data.expected_season, LeagueOperation.action == "advance"))
+        if operation.result.get("automation_stage") == "complete" or advanced:
+            return operation.result.get("automation_summary", {}) | {"advanced_to_season": data.expected_season + 1, "complete": True}
+        OffseasonService(session).prepare_development(league_id)
+        usage_id = operation.result.get("draft_usage_id") if operation.result.get("draft_usage_id") else operation.result.get("automation_summary", {}).get("draft_usage_id")
+        operation.result = operation.result | {"automation_stage": "applying_draft_class" if usage_id else "generating_draft_class"}
+        record_activity(session, "offseason_automation_started", f"The commissioner started offseason automation for season {data.expected_season}; AI generation is logged separately.", league=league)
+        session.commit()
+
+    if not usage_id:
+        ai = OptionalAIService(factory, request.app.state.settings, getattr(request.app.state, "ai_provider", None))
+        generated = ai.generate(league_id, AIRequest(purpose="draft_classes", request_key=data.request_key))
+        usage_id = generated["usage_id"]
+        with factory() as session:
+            operation = session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league_id, LeagueOperation.season == data.expected_season, LeagueOperation.action == "offseason"))
+            operation.result = operation.result | {"draft_usage_id": usage_id, "automation_stage": "applying_draft_class"}
+            session.commit()
+    try:
+        with factory() as session:
+            result = OffseasonService(session).automate_draft(league_id, usage_id)
+    except Exception:
+        with factory() as session:
+            operation = session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league_id, LeagueOperation.season == data.expected_season, LeagueOperation.action == "offseason"))
+            if not operation.result.get("automated_draft_complete"):
+                operation.result = operation.result | {"draft_usage_id": None, "automation_stage": "draft_generation_failed"}
+                record_activity(session, "offseason_automation_step_failed", "AI draft class application failed atomically; no draft selections were created. Review the reported error before retrying.", league=league)
+                session.commit()
+        raise
+    with factory() as session:
+        operation = session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league_id, LeagueOperation.season == data.expected_season, LeagueOperation.action == "offseason"))
+        operation.result = operation.result | {"automation_stage": "automating_gm_trades"}
+        session.commit()
+
+    proposals = []
+    with factory() as session:
+        proposals = TradeService(session).autonomous_proposals(league_id, limit=4)
+    pending_ids = [record.id for record in proposals]
+    completed_trades = 0
+    for _ in range(5):
+        if not pending_ids:
+            break
+        following = []
+        with factory() as session:
+            service = TradeService(session)
+            for trade_id in pending_ids:
+                evaluated = service.negotiate(league_id, trade_id)
+                if evaluated.status == "accepted":
+                    service.execute(league_id, evaluated.id)
+                    completed_trades += 1
+                elif evaluated.status == "proposed" and evaluated.parent_id:
+                    following.append(evaluated.id)
+        pending_ids = following
+
+    with factory() as session:
+        result = OffseasonService(session).automate_lineups_and_free_agency(league_id)
+        operation = session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league_id, LeagueOperation.season == data.expected_season, LeagueOperation.action == "offseason"))
+        result = result | {"gm_trades_completed": completed_trades, "gm_trade_proposals": len(proposals)}
+        operation.result = operation.result | {"automation_summary": result, "automation_stage": "management_complete"}
+        session.commit()
+
+    with factory() as session:
+        advanced = OffseasonService(session).advance(league_id, data)
+        next_season = advanced.result["next_season"]
+    CheckpointService(factory, request.app.state.settings.data_dir).create(league_id, data.expected_season, "end_offseason", data.seed)
+    with factory() as session:
+        operation = session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league_id, LeagueOperation.season == data.expected_season, LeagueOperation.action == "offseason"))
+        operation.result = operation.result | {"automation_stage": "complete", "automation_summary": result | {"advanced_to_season": next_season, "complete": True}}
+        record_activity(session, "offseason_automation_complete", f"Automated offseason complete. Season {next_season} is ready; game simulation remains a separate commissioner action.", league=session.get(League, league_id))
+        session.commit()
+    return result | {"advanced_to_season": next_season, "complete": True}
 
 
 def prospect_out(prospect):

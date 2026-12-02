@@ -1,10 +1,12 @@
-import { useEffect, useRef, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { X } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import { api } from '../api/client'
 import { managementAPI } from '../api/management'
 import { useLeague } from '../hooks/useLeague'
 import type { Attributes, GMAttributes, GoalieAttributes, PlayerInput, Position, Slot } from '../types'
+import type { AIFranchise } from '../types/management'
 import { humanize } from '../components/ui'
 
 type Kind = 'league' | 'franchise' | 'player' | 'gm' | 'prospect'
@@ -25,7 +27,14 @@ export function CreateForm({kind, close}: {kind: Kind; close: () => void}) {
   const isPlayer = kind === 'player' || kind === 'prospect'
   const cache = useQueryClient()
   const dialog = useRef<HTMLDialogElement>(null)
+  const formRef = useRef<HTMLFormElement>(null)
+  const [ideaPrompt, setIdeaPrompt] = useState('')
   const teams = useQuery({queryKey: ['franchises', league?.id], queryFn: () => api.franchises(league?.id), enabled: !!league})
+  const aiStatus = useQuery({queryKey: ['ai-status', league?.id], queryFn: () => managementAPI.aiStatus(league!.id), enabled: kind === 'franchise' && !!league})
+  const franchiseIdeas = useMutation({mutationFn: () => {
+    if (!league) throw new Error('Create a league first.')
+    return managementAPI.aiGenerate(league.id, 'franchise_ideas', null, ideaPrompt)
+  }})
   const mutation = useMutation({
     mutationFn: async (form: FormData) => {
       const s = (key: string) => String(form.get(key) ?? '').trim()
@@ -38,7 +47,7 @@ export function CreateForm({kind, close}: {kind: Kind; close: () => void}) {
       }
       if (kind === 'franchise') {
         if (!league) throw new Error('Create a league first.')
-        await api.createFranchise({league_id: league.id, name: s('name'), abbreviation: s('abbreviation').toUpperCase(), conference: s('conference'), character_universe: s('character_universe'), description: s('description'), primary_color: s('primary_color'), secondary_color: s('secondary_color'), founding_season: league.current_season, active: true})
+        await api.createFranchise({league_id: league.id, name: s('name'), abbreviation: s('abbreviation').toUpperCase(), conference: null, character_universe: s('character_universe'), description: s('description'), primary_color: s('primary_color'), secondary_color: s('secondary_color'), founding_season: league.current_season, active: true})
       }
       if (isPlayer) {
         const input: PlayerInput = {name: s('name'), character_universe: s('character_universe'), primary_position: s('primary_position') as Position, secondary_positions: form.getAll('secondary_positions').map(String) as Position[], archetype: s('archetype'), overall_rating: n('overall_rating'), potential_rating: n('potential_rating'), league_experience: kind === 'prospect' ? 0 : n('league_experience'), career_status: 'active', attributes: {season: league?.current_season ?? 1, ...ratings(skaterKeys)} as Attributes, goalie_attributes: s('primary_position') === 'G' ? {season: league?.current_season ?? 1, ...ratings(goalieKeys, 'g_')} as GoalieAttributes : null, franchise_id: kind === 'player' && s('franchise_id') ? n('franchise_id') : null, assigned_position: kind === 'player' && s('franchise_id') ? s('assigned_position') as Slot : null, portrait_path: s('portrait_path') || null, portrait_source: s('portrait_source') || null, portrait_license: s('portrait_license') || null}
@@ -46,7 +55,7 @@ export function CreateForm({kind, close}: {kind: Kind; close: () => void}) {
         input.consistency = n('consistency')
         input.injury_proneness = n('injury_proneness')
         if (kind === 'prospect') {
-          if (!league || !s('franchise_id')) throw new Error('Choose the prospect’s eligible franchise.')
+          if (!league || !s('franchise_id')) throw new Error('Choose the prospectâ€™s eligible franchise.')
           await managementAPI.createProspect(league.id, n('franchise_id'), input)
         } else await api.createPlayer(input)
       }
@@ -58,20 +67,27 @@ export function CreateForm({kind, close}: {kind: Kind; close: () => void}) {
   })
   useEffect(() => { dialog.current?.showModal() }, [])
   const submit = (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); mutation.mutate(new FormData(event.currentTarget)) }
-  return <dialog ref={dialog} className="create-dialog" onCancel={event => { if (mutation.isPending) event.preventDefault(); else close() }}>
-    <form onSubmit={submit}>
-      <div className="dialog-header"><div><span className="eyebrow">COMMISSIONER TOOLS</span><h2>Create {kind === 'gm' ? 'general manager' : kind}</h2></div><button type="button" className="icon-button" aria-label="Close form" onClick={close} disabled={mutation.isPending}><X/></button></div>
+  const useFranchiseIdea = (idea: AIFranchise) => {
+    const fields = {name: idea.name, abbreviation: idea.abbreviation, character_universe: idea.character_universe, description: idea.description, primary_color: idea.primary_color, secondary_color: idea.secondary_color}
+    for (const [name, value] of Object.entries(fields)) {
+      const field = formRef.current?.elements.namedItem(name)
+      if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) field.value = value
+    }
+  }
+  return <dialog ref={dialog} className="create-dialog" onCancel={event => { if (mutation.isPending || franchiseIdeas.isPending) event.preventDefault(); else close() }}>
+    <form ref={formRef} onSubmit={submit}>
+      <div className="dialog-header"><div><span className="eyebrow">COMMISSIONER TOOLS</span><h2>Create {kind === 'gm' ? 'general manager' : kind}</h2></div><button type="button" className="icon-button" aria-label="Close form" onClick={close} disabled={mutation.isPending || franchiseIdeas.isPending}><X/></button></div>
       <p className="muted">{kind === 'player' ? 'Founding players require commissioner-approved ratings. Enter every attribute explicitly.' : 'Add your approved league records. All changes are saved locally.'}</p>
       <div className="form-grid">
         <Field name="name" label={kind === 'gm' ? 'Character name' : 'Name'} maxLength={120}/>
         {kind === 'league' && <Field name="current_season" label="Starting season" type="number" min={1} defaultValue={1}/>}
         {kind !== 'league' && <Field name="character_universe" label="Character universe" maxLength={120}/>}
         {kind === 'franchise' && <>
-          <Field name="abbreviation" label="Abbreviation" maxLength={5} pattern="[A-Z0-9]{2,5}" placeholder="2–5 uppercase letters"/>
-          <label>Conference<input name="conference" required maxLength={60} list="conferences"/><datalist id="conferences">{[...new Set(teams.data?.map(t => t.conference))].map(c => <option key={c}>{c}</option>)}</datalist></label>
+          <Field name="abbreviation" label="Abbreviation" maxLength={5} pattern="[A-Z0-9]{2,5}" placeholder="2â€“5 uppercase letters"/>
           <Field name="primary_color" label="Primary color" type="color" defaultValue="#173B45"/>
           <Field name="secondary_color" label="Secondary color" type="color" defaultValue="#E5B65A"/>
           <label className="wide">Description<textarea name="description" maxLength={3000}/></label>
+          <section className="wide"><h3>AI franchise ideas</h3><p className="muted">Enter the franchise universe or theme, such as Star Wars. AI will suggest names, abbreviations, descriptions, and colors. Conference assignment happens separately.</p><label>Franchise universe or theme<input value={ideaPrompt} onChange={event => setIdeaPrompt(event.target.value)} maxLength={1000} placeholder="Star Wars"/></label><div className="management-actions"><button type="button" className="button subtle" disabled={!aiStatus.data?.configured || franchiseIdeas.isPending || !ideaPrompt.trim()} onClick={() => franchiseIdeas.mutate()}>{franchiseIdeas.isPending ? 'Generating ideas...' : 'Generate franchise ideas'}</button>{!aiStatus.data?.configured && <Link className="text-link" to="/ai" onClick={close}>Connect ChatGPT in Scouting & stories</Link>}</div>{franchiseIdeas.error && <p role="alert" className="form-error">{franchiseIdeas.error.message}</p>}{franchiseIdeas.data?.content.proposed_franchises?.map((idea, index) => <article className="prospect-card" key={`${idea.abbreviation}-${index}`}><h4>{idea.name} <span className="eyebrow">{idea.abbreviation}</span></h4><p>{idea.character_universe} ? Conference pending</p><p>{idea.description}</p><div className="color-chips"><span style={{background: idea.primary_color}}/><code>{idea.primary_color}</code><span style={{background: idea.secondary_color}}/><code>{idea.secondary_color}</code></div><p className="review-rationale">{idea.rationale}</p><button type="button" className="button subtle" onClick={() => useFranchiseIdea(idea)}>Use this idea</button></article>)}</section>
         </>}
         {(isPlayer || kind === 'gm') && <>
           <Field name="archetype" label={kind === 'gm' ? 'Public philosophy' : 'Archetype'} maxLength={80}/>
@@ -92,13 +108,13 @@ export function CreateForm({kind, close}: {kind: Kind; close: () => void}) {
         {kind === 'gm' && <><Field name="executive_experience" label="Executive experience" type="number" min={0} defaultValue={0}/><Field name="former_player_id" label="Former player ID (optional)" type="number" min={1} required={false}/></>}
       </div>
       {isPlayer && <>
-        <h3>Player attributes · 1–99</h3><Ratings keys={skaterKeys}/>
+        <h3>Player attributes Â· 1â€“99</h3><Ratings keys={skaterKeys}/>
         <details><summary>Goalie attributes (required for goalies)</summary><p className="muted">Fill all eight when primary position is G.</p><div className="ratings-inputs">{goalieKeys.map(key => <Field key={key} name={`g_${key}`} label={humanize(key)} type="number" min={1} max={99} required={false}/>)}</div></details>
         <details><summary>Approved portrait reference</summary><div className="form-grid"><Field name="portrait_path" label="Approved URL or /portraits/filename" required={false} maxLength={500}/><Field name="portrait_source" label="Source / attribution" required={false} maxLength={300}/><Field name="portrait_license" label="License / permission" required={false} maxLength={300}/></div></details>
       </>}
-      {kind === 'gm' && <><h3>Public attributes · 1–99</h3><Ratings keys={gmKeys}/></>}
+      {kind === 'gm' && <><h3>Public attributes Â· 1â€“99</h3><Ratings keys={gmKeys}/></>}
       {mutation.error && <p role="alert" className="form-error">{mutation.error.message}</p>}
-      <footer className="dialog-footer"><button type="button" className="button subtle" onClick={close} disabled={mutation.isPending}>Cancel</button><button className="button primary" type="submit" disabled={mutation.isPending}>{mutation.isPending ? 'Saving…' : `Create ${kind === 'gm' ? 'GM' : kind}`}</button></footer>
+      <footer className="dialog-footer"><button type="button" className="button subtle" onClick={close} disabled={mutation.isPending || franchiseIdeas.isPending}>Cancel</button><button className="button primary" type="submit" disabled={mutation.isPending || franchiseIdeas.isPending}>{mutation.isPending ? 'Savingâ€¦' : `Create ${kind === 'gm' ? 'GM' : kind}`}</button></footer>
     </form>
   </dialog>
 }

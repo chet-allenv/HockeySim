@@ -1,19 +1,22 @@
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import { ArrowUpRight, Search } from 'lucide-react'
 import { api } from '../api/client'
 import { useLeague } from '../hooks/useLeague'
 import { GMHistory } from '../features/GMHistory'
 import { CreateForm } from '../features/CreateForm'
+import { ConferenceAssignments } from '../features/ConferenceAssignments'
 import { CreateButton, Empty, PageHeader, Portrait, State, humanize } from '../components/ui'
 
 export function Franchises() {
   const {league, isPending, error} = useLeague()
+  const cache = useQueryClient()
   const [create, setCreate] = useState(false)
   const teams = useQuery({queryKey: ['franchises', league?.id], queryFn: () => api.franchises(league!.id), enabled: !!league})
+  const remove = useMutation({mutationFn: (id: number) => api.deleteFranchise(id), onSuccess: async () => {await cache.invalidateQueries()}})
   return <State loading={isPending || (!!league && teams.isPending)} error={error || teams.error}><PageHeader label="THE LEAGUE" title="Franchises" action={league && <CreateButton onClick={() => setCreate(true)}>Add franchise</CreateButton>}>Sixteen identities. Two conferences. One championship.</PageHeader>
-    {!league ? <Empty title="Establish your league first." action={<Link className="button primary" to="/settings">Go to settings</Link>}>Create a league before choosing its franchises.</Empty> : teams.data?.length ? <div className="franchise-grid">{teams.data.map(team => <Link to={`/franchises/${team.id}`} className="franchise-tile" key={team.id} style={{borderTopColor: team.primary_color}}><div className="tile-top"><span className="team-monogram large" style={{background: team.primary_color, color: team.secondary_color}}>{team.abbreviation}</span><ArrowUpRight size={20}/></div><span className="eyebrow">{team.conference}</span><h2>{team.name}</h2><p>{team.character_universe}</p><div className="tile-stats"><div><strong>{team.roster_count}<small> / 9</small></strong><span>Active roster</span></div><div><strong className="gm-name">{team.general_manager_name ?? 'Unassigned'}</strong><span>General manager</span></div></div></Link>)}</div> : <Empty title="Choose your founding franchises." action={<CreateButton onClick={() => setCreate(true)}>Add first franchise</CreateButton>}>Add the names, universes, and conference alignment approved for your league.</Empty>}
+    {!league ? <Empty title="Establish your league first." action={<Link className="button primary" to="/settings">Go to settings</Link>}>Create a league before choosing its franchises.</Empty> : <><ConferenceAssignments/>{teams.data?.length ? <div className="franchise-grid">{teams.data.map(team => <article className="franchise-tile" key={team.id} style={{borderTopColor: team.primary_color}}><Link to={`/franchises/${team.id}`}><div className="tile-top"><span className="team-monogram large" style={{background: team.primary_color, color: team.secondary_color}}>{team.abbreviation}</span><ArrowUpRight size={20}/></div><span className="eyebrow">{team.conference ?? 'Conference pending'}</span><h2>{team.name}</h2><p>{team.character_universe}</p><div className="tile-stats"><div><strong>{team.roster_count}<small> / 9</small></strong><span>Active roster</span></div><div><strong className="gm-name">{team.general_manager_name ?? 'Unassigned'}</strong><span>General manager</span></div></div></Link>{['setup', 'offseason'].includes(league.current_phase) && <button className="button subtle" disabled={remove.isPending} onClick={() => {if (window.confirm(`Delete ${team.name}? This is only allowed before the franchise has roster, career, transaction, or competition history.`)) remove.mutate(team.id)}}>Delete franchise</button>}</article>)}</div> : <Empty title="Choose your founding franchises." action={<CreateButton onClick={() => setCreate(true)}>Add first franchise</CreateButton>}>Add franchise names and universes. Conference alignment is handled separately.</Empty>}{remove.error && <p role="alert" className="form-error">{remove.error.message}</p>}</>}
     {create && <CreateForm kind="franchise" close={() => setCreate(false)}/>}
   </State>
 }

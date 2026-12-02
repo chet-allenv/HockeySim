@@ -61,6 +61,11 @@ def validation(entity_id: int, db: DB):
     return LeagueService(db).validation(entity_id)
 
 
+@router.post("/leagues/{entity_id}/conferences/assign-defaults")
+def assign_default_conferences(entity_id: int, db: DB):
+    return LeagueService(db).assign_default_conferences(entity_id)
+
+
 @router.get("/activity", response_model=list[ActivityOut])
 def all_activity(db: DB, offset: Offset = 0, limit: Limit = 50):
     return DirectoryRepository(db).activity(offset=offset, limit=limit)
@@ -98,6 +103,11 @@ def franchises(db: DB, offset: Offset = 0, limit: Limit = 50, league_id: int | N
 def create_franchise(data: FranchiseCreate, db: DB):
     team = LeagueService(db).create_franchise(data)
     return DirectoryRepository(db).franchise_out(team)
+
+
+@router.delete("/franchises/{entity_id}")
+def delete_franchise(entity_id: int, db: DB):
+    return LeagueService(db).delete_franchise(entity_id)
 
 
 @router.get("/franchises/{entity_id}", response_model=FranchiseOut)

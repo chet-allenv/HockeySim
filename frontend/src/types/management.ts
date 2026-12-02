@@ -1,4 +1,4 @@
-import type { PlayerInput } from './index'
+import type { GMAttributes, PlayerInput } from './index'
 
 export interface DevelopmentReview { id: number; player_id: number; status: string; proposal: {previous_overall: number; overall_rating: number; potential_rating: number; league_experience: number; retire: boolean; rationale: string; attributes: Record<string, number>; goalie_attributes: Record<string, number>} }
 export interface Prospect { id: number; league_id: number; season: number; eligible_franchise_id: number; profile: PlayerInput; status: string; approval_notes: string | null }
@@ -9,8 +9,12 @@ export interface Checkpoint { id: number; season: number; phase: string; created
 export interface HockeyEvent { sequence: number; second: number; kind: string; franchise_id: number; player_id: number | null; goalie_id: number | null; assists: number[]; strength: string; successful: boolean; duration: number }
 export interface GamePayload { id: number; competition: string; game_number: number; home_id: number; away_id: number; random_seed: number; status?: string; decision?: string; events: HockeyEvent[] }
 export interface AICharacter { name: string; character_universe: string; primary_position: PlayerInput['primary_position']; archetype: string; overall_rating: number; potential_rating: number; attributes: {attribute: string; value: number}[]; goalie_attributes: {attribute: string; value: number}[]; rationale: string }
-export interface AIContent { title: string; body: string; facts: string[]; source_game_ids: number[]; proposed_characters: AICharacter[] }
+export interface AIFranchise { name: string; abbreviation: string; character_universe: string; description: string; primary_color: string; secondary_color: string; rationale: string }
+export interface AIFoundingPlayer extends AICharacter { assigned_position: PlayerInput['primary_position'] | 'B1' | 'B2' | 'B3'; secondary_positions: PlayerInput['primary_position'][] }
+export interface AIFoundingFranchise { franchise_id: number; general_manager: {character_name: string; character_universe: string; archetype: string; attributes: GMAttributes; rationale: string}; players: AIFoundingPlayer[] }
+export interface AIFranchiseDraftClass { franchise_id: number; prospects: AICharacter[] }
+export interface AIContent { title: string; body: string; facts: string[]; source_game_ids: number[]; proposed_characters: AICharacter[]; proposed_franchises?: AIFranchise[]; founding_rosters?: AIFoundingFranchise[]; founding_approved?: boolean; draft_classes?: AIFranchiseDraftClass[] }
 export interface AIUsage { id: number; season: number; purpose: string; model: string; input_tokens: number; output_tokens: number; reserved_tokens: number; status: string; result: AIContent | null; story_id: number | null; created_at: string }
-export interface AIStatus { configured: boolean; model: string | null; daily_calls: number; daily_call_limit: number; reserved_tokens_today: number; daily_token_budget: number; note: string }
+export interface AIStatus { configured: boolean; provider: string; chatgpt: {session: {status: string; sharing: boolean; identity?: {name?: string; email?: string}; error?: {message: string}}; models: {slug: string; displayName: string}[]}; model: string | null; daily_calls: number; daily_call_limit: number; reserved_tokens_today: number; daily_token_budget: number; note: string }
 export interface Story { id: number; season: number; title: string; body: string; created_at: string; usage_id: number; source: string }
 export interface Award { id: number; season: number; competition: string; name: string; player_id: number | null; franchise_id: number | null; description: string; created_at: string }

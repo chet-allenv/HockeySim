@@ -12,9 +12,13 @@ class Settings(BaseSettings):
     ai_model: str = ""
     ai_timeout_seconds: float = Field(default=20, ge=1, le=120)
     ai_max_retries: int = Field(default=1, ge=0, le=2)
-    ai_daily_call_limit: int = Field(default=20, ge=1, le=100)
-    ai_daily_token_budget: int = Field(default=100000, ge=1000, le=1000000)
+    # High personal-use caps: enough headroom for normal play while retaining
+    # a ceiling against runaway loops or accidental repeated requests.
+    ai_daily_call_limit: int = Field(default=1000, ge=1, le=10000)
+    ai_daily_token_budget: int = Field(default=10000000, ge=1000, le=100000000)
     ai_max_output_tokens: int = Field(default=1200, ge=100, le=2000)
+    chatgpt_runtime_url: str = "http://127.0.0.1:8765"
+    chatgpt_runtime_key: SecretStr | None = None
 
     @property
     def database_url(self) -> str:

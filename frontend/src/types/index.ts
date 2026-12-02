@@ -1,7 +1,7 @@
 export type Position = 'C' | 'LW' | 'RW' | 'LD' | 'RD' | 'G'
 export type Slot = Position | 'B1' | 'B2' | 'B3'
 export interface League { id: number; name: string; current_season: number; current_phase: string; created_at: string; updated_at: string }
-export interface FranchiseInput { league_id: number; name: string; abbreviation: string; conference: string; character_universe: string; description: string; primary_color: string; secondary_color: string; founding_season: number; active: boolean; logo_path?: string | null }
+export interface FranchiseInput { league_id: number; name: string; abbreviation: string; conference: string | null; character_universe: string; description: string; primary_color: string; secondary_color: string; founding_season: number; active: boolean; logo_path?: string | null }
 export interface Franchise extends FranchiseInput { id: number; roster_count: number; general_manager_id: number | null; general_manager_name: string | null }
 export interface Attributes { season: number; skating: number; shooting: number; passing: number; defense: number; physicality: number; hockey_iq: number; stamina: number; discipline: number }
 export interface GoalieAttributes { season: number; reflexes: number; positioning: number; glove: number; blocking: number; rebound_control: number; movement: number; hockey_iq: number; stamina: number }

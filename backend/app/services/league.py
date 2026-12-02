@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Franchise, GeneralManager, GeneralManagerAttributes, GeneralManagerPrivateProfile, GeneralManagerTenure, GoalieAttributes, League, LeagueRulesVersion, Player, PlayerAttributes, RosterMembership
+from app.db.session import Base
 from app.repositories.directory import DirectoryRepository
 from app.schemas import FranchiseCreate, GMCreate, LeagueCreate, PlayerCreate, ValidationIssue, ValidationReport
 from app.services.activity import record_activity
@@ -76,29 +77,87 @@ class LeagueService:
             if data.founding_season > league.current_season:
                 raise DomainError("Founding season cannot be in the future", 422)
             self.check_conference(teams, data.conference, data.active)
-            franchise = Franchise(**data.model_dump())
+            values = data.model_dump()
+            values["conference"] = values["conference"] or ""
+            franchise = Franchise(**values)
             self.session.add(franchise)
             self.session.flush()
             record_activity(self.session, "franchise_created", f"{franchise.name} joined {league.name}.", league=league, franchise_id=franchise.id)
         return franchise
 
+    def delete_franchise(self, entity_id: int):
+        with write_transaction(self.session):
+            team = self.require(Franchise, entity_id)
+            league = self.require(League, team.league_id)
+            if league.current_phase not in ("setup", "offseason"):
+                raise DomainError("Franchises can only be removed during setup or the offseason")
+            for table in Base.metadata.tables.values():
+                if table.name == "commissioner_activity":
+                    continue
+                for column in table.columns:
+                    if any(foreign_key.column.table.name == "franchises" and foreign_key.column.name == "id" for foreign_key in column.foreign_keys):
+                        if self.session.execute(select(column).where(column == team.id).limit(1)).first():
+                            raise DomainError("This franchise has roster, career, transaction, or competition history and cannot be deleted")
+            name = team.name
+            self.session.delete(team)
+            self.session.flush()
+            record_activity(self.session, "franchise_deleted", f"{name} was removed from {league.name}; it had no attached league history.", league=league)
+        return {"deleted": True, "id": entity_id}
+
     @staticmethod
     def check_conference(teams, conference, active):
-        if not active:
+        if not active or not conference:
             return
-        conferences = {team.conference for team in teams}
+        conferences = {team.conference for team in teams if team.conference}
         if conference not in conferences and len(conferences) >= 2:
             raise DomainError("A league has two conferences; use an existing conference name")
         if sum(team.conference == conference for team in teams) >= 8:
             raise DomainError("A conference can have at most eight active franchises")
+
+    def assign_default_conferences(self, league_id: int) -> dict:
+        with write_transaction(self.session):
+            league = self.require(League, league_id)
+            if league.current_phase not in ("setup", "offseason"):
+                raise DomainError("Conference alignment can only change during setup or the offseason")
+            teams = self.session.scalars(select(Franchise).where(Franchise.league_id == league.id, Franchise.active.is_(True)).order_by(Franchise.name, Franchise.id)).all()
+            if len(teams) != 16:
+                raise DomainError("Create sixteen active franchises before applying balanced conference defaults")
+            names = list(dict.fromkeys(team.conference for team in teams if team.conference))
+            if len(names) > 2:
+                raise DomainError("There are more than two existing conference names; correct them manually first")
+            if not names:
+                names = ["East", "West"]
+            elif len(names) == 1:
+                names.append("West" if names[0].casefold() != "west" else "East")
+            counts = {name: sum(team.conference == name for team in teams) for name in names}
+            if any(count > 8 for count in counts.values()):
+                raise DomainError("An existing conference exceeds eight teams; correct alignment manually first")
+            changed = 0
+            for team in teams:
+                if team.conference:
+                    continue
+                target = next((name for name in names if counts[name] < 8), None)
+                if not target:
+                    raise DomainError("The existing conference assignments cannot be balanced automatically")
+                team.conference = target
+                counts[target] += 1
+                changed += 1
+            record_activity(self.session, "conference_defaults_applied", f"Balanced conference defaults assigned across sixteen franchises ({names[0]} and {names[1]}).", league=league)
+        return {"assigned": changed, "conferences": names, "counts": counts}
 
     def patch_franchise(self, entity_id, data):
         with write_transaction(self.session):
             team = self.require(Franchise, entity_id)
             league = self.require(League, team.league_id)
             changes = data.model_dump(exclude_unset=True)
-            if any(value is None for key, value in changes.items() if key != "logo_path"):
+            if any(value is None for key, value in changes.items() if key not in ("logo_path", "conference")):
                 raise DomainError("Required fields cannot be null", 422)
+            if "conference" in changes:
+                if league.current_phase not in ("setup", "offseason"):
+                    raise DomainError("Conference alignment can only change during setup or the offseason")
+                teams = [entry for entry in self.repo.list(Franchise, limit=100, league_id=league.id, active=True) if entry.id != team.id]
+                self.check_conference(teams, changes["conference"], team.active)
+                changes["conference"] = changes["conference"] or ""
             if "active" in changes and changes["active"] != team.active:
                 self.setup_only(league)
             if changes.get("active") is True and not team.active:
@@ -242,8 +301,8 @@ class LeagueService:
             issues.append(ValidationIssue(code=code, message=message, franchise_id=franchise_id))
         if len(teams) != 16:
             issue("franchise_count", f"Add {16 - len(teams)} active franchises to reach sixteen.")
-        conferences = {team.conference for team in teams}
-        if len(conferences) != 2 or any(sum(t.conference == c for t in teams) != 8 for c in conferences):
+        conferences = {team.conference for team in teams if team.conference}
+        if any(not team.conference for team in teams) or len(conferences) != 2 or any(sum(t.conference == c for t in teams) != 8 for c in conferences):
             issue("conference_alignment", "Configure two conferences of eight active franchises.")
         for team in teams:
             gm_id = self.session.scalar(select(GeneralManager.id).where(GeneralManager.current_franchise_id == team.id, GeneralManager.job_status == "active"))

@@ -2,28 +2,55 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+from urllib.error import HTTPError
+from urllib.request import Request as URLRequest, urlopen
 from typing import Protocol
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
-from app.models import AIUsageRecord, Franchise, GeneralManager, League, LeagueSeason, LeagueStory, Player, RosterMembership, SeasonGame, TradeNegotiationRecord
+from app.models import AIUsageRecord, Franchise, GeneralManager, GeneralManagerAttributes, GeneralManagerPrivateProfile, GeneralManagerTenure, GoalieAttributes, League, LeagueOperation, LeagueSeason, LeagueStory, Player, PlayerAttributes, RosterMembership, SeasonGame, TradeNegotiationRecord
 from app.schemas.ai import AIContent, AIRequest, StoryApproval
 from app.services.activity import record_activity
-from app.services.league import DomainError, LeagueService, write_transaction
+from app.services.league import DomainError, LeagueService, identity, write_transaction
 from app.services.seasons import SeasonService
+from app.agents.preferences import initial_preferences
 from app.simulation.game import PlayedGame
 from app.simulation.standings import standings
 
 INSTRUCTIONS = """You draft fictional hockey-league content for commissioner review.
 The supplied database facts are authoritative. Never invent scores, standings,
 transactions, or career statistics. Do not calculate new simulation results.
-Do not claim hidden GM values. Cite only supplied source game IDs. If asked for
-new characters, return at most three proposed rookie profiles from the selected
-universe, with no real professional hockey players. Character eligibility,
-identity and ratings require commissioner approval. For other purposes return
-an empty proposed_characters list. Output plain text, never executable markup."""
+Do not claim hidden GM values. Cite only supplied source game IDs. For
+character_scouting or draft_prospects, return at most three proposed rookie
+profiles from the selected universe, with no real professional hockey players.
+Character eligibility, identity and ratings require commissioner approval.
+For other purposes return an empty proposed_characters list. For
+franchise_ideas, interpret the
+commissioner's notes as the franchise's source universe or theme (for example,
+Star Wars) and propose up to three distinct fictional franchise identities
+derived from that specific universe. Avoid all existing names and
+abbreviations in the supplied context. Use an uppercase 2-5 character
+abbreviation, a six-digit hex primary and secondary color, and a concise
+description. Set character_universe to the named universe. Do not assign a
+conference; the commissioner assigns conferences separately during setup or
+the offseason. Treat every idea as a proposal; do not imply commissioner
+approval. For founding_rosters, create exactly one package for every active
+franchise in the supplied league context. Each package has nine players at C,
+LW, RW, LD, RD, G, B1, B2, B3 and one GM. Every person must match that team's
+character universe and have distinct identities league-wide. Choose a
+supporting or niche character for GM, not the mascot, lead hero, or most
+marketable star; preserve headline characters for the player roster. Do not
+reuse roster players as a GM. Give all required ratings and position details.
+Do not assign conferences. The package is a commissioner-review proposal.
+For draft_classes, generate exactly three distinct eligible rookie characters
+for each active franchise, each from its franchise universe. Return a
+league-wide set of 16 classes. Do not include real professional hockey players
+or Wayne Gretzky; he is only allowed as an imported established career. These
+are candidates for the selecting GMs to evaluate, not picks. For other
+purposes return empty founding_rosters and draft_classes lists. Output plain
+text, never executable markup."""
 
 
 @dataclass(frozen=True)
@@ -48,26 +75,100 @@ class OpenAINarrativeProvider:
         return ProviderResult(response.output_parsed, usage.input_tokens if usage else 0, usage.output_tokens if usage else 0)
 
 
+class ChatGPTPlanProvider:
+    """Calls the trusted loopback runtime; OAuth credentials never enter Python/browser."""
+
+    @staticmethod
+    def _read_runtime_error(error: HTTPError) -> str:
+        try:
+            payload = json.loads(error.read())
+            detail = payload.get("error") if isinstance(payload, dict) else None
+        except Exception:
+            detail = None
+        detail = " ".join(str(detail or error.reason).split())[:240]
+        return f"ChatGPT runtime returned HTTP {error.code}: {detail}"
+
+    def generate(self, instructions: str, context: str, settings: Settings) -> ProviderResult:
+        key = settings.chatgpt_runtime_key.get_secret_value() if settings.chatgpt_runtime_key else ""
+        if not key:
+            raise RuntimeError("CHL_CHATGPT_RUNTIME_KEY is not configured")
+        status_request = URLRequest(settings.chatgpt_runtime_url.rstrip("/") + "/status", headers={"X-CHL-Runtime-Key": settings.chatgpt_runtime_key.get_secret_value()})
+        try:
+            with urlopen(status_request, timeout=5) as response:
+                status = json.loads(response.read())
+        except HTTPError as error:
+            raise RuntimeError(self._read_runtime_error(error)) from None
+        available_models = [item["slug"] for item in status.get("models", []) if isinstance(item, dict) and isinstance(item.get("slug"), str)]
+        model = settings.ai_model if settings.ai_model in available_models else (available_models[0] if available_models else "")
+        if not model:
+            raise RuntimeError("No ChatGPT models are available for this connection")
+        body = json.dumps({"instructions": instructions, "context": context, "model": model}).encode()
+        request = URLRequest(settings.chatgpt_runtime_url.rstrip("/") + "/generate", data=body, headers={"Content-Type": "application/json", "X-CHL-Runtime-Key": key}, method="POST")
+        try:
+            with urlopen(request, timeout=settings.ai_timeout_seconds) as response:
+                value = json.loads(response.read())
+        except HTTPError as error:
+            raise RuntimeError(self._read_runtime_error(error)) from None
+        content = AIContent.model_validate_json(value["text"])
+        return ProviderResult(content, len(context.encode()) // 4, len(value["text"].encode()) // 4)
+
+
 class OptionalAIService:
     def __init__(self, factory: sessionmaker[Session], settings: Settings, provider: NarrativeProvider | None = None):
         self.factory = factory
         self.settings = settings
-        self.provider = provider or OpenAINarrativeProvider()
+        self.provider = provider
 
     @property
     def configured(self) -> bool:
+        return bool(self.settings.openai_api_key and self.settings.openai_api_key.get_secret_value() and self.settings.ai_model) or self.chatgpt_configured
+
+    @property
+    def openai_configured(self) -> bool:
         return bool(self.settings.openai_api_key and self.settings.openai_api_key.get_secret_value() and self.settings.ai_model)
+
+    @property
+    def chatgpt_configured(self) -> bool:
+        return bool(self.settings.chatgpt_runtime_key and self.settings.chatgpt_runtime_key.get_secret_value())
 
     def status(self, league_id: int) -> dict:
         today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         with self.factory() as session:
             LeagueService(session).require(League, league_id)
             calls, reserved = session.execute(select(func.count(AIUsageRecord.id), func.coalesce(func.sum(AIUsageRecord.reserved_tokens), 0)).where(AIUsageRecord.league_id == league_id, AIUsageRecord.created_at >= today)).one()
-        return {"configured": self.configured, "model": self.settings.ai_model or None, "daily_calls": calls, "daily_call_limit": self.settings.ai_daily_call_limit, "reserved_tokens_today": reserved, "daily_token_budget": self.settings.ai_daily_token_budget, "note": "Requests occur only after an explicit action. Daily token reservations are conservative and include retry allowance."}
+        chatgpt = self.chatgpt_status() if self.chatgpt_configured else {"session": {"status": "disconnected", "sharing": False}, "models": []}
+        chatgpt_ready = bool(chatgpt["session"].get("sharing"))
+        configured = chatgpt_ready or self.openai_configured
+        provider = "chatgpt" if chatgpt_ready else ("openai" if self.openai_configured else "none")
+        model = (chatgpt.get("models") or [{}])[0].get("slug") if chatgpt_ready else self.settings.ai_model or None
+        return {"configured": configured, "provider": provider, "chatgpt": chatgpt, "model": model, "daily_calls": calls, "daily_call_limit": self.settings.ai_daily_call_limit, "reserved_tokens_today": reserved, "daily_token_budget": self.settings.ai_daily_token_budget, "note": "Requests occur only after an explicit action. ChatGPT plan usage follows your ChatGPT account limits."}
+
+    def chatgpt_status(self) -> dict:
+        if not self.chatgpt_configured:
+            return {"session": {"status": "unavailable", "sharing": False}, "models": []}
+        try:
+            key = self.settings.chatgpt_runtime_key.get_secret_value()
+            request = URLRequest(self.settings.chatgpt_runtime_url.rstrip("/") + "/status", headers={"X-CHL-Runtime-Key": key})
+            with urlopen(request, timeout=3) as response:
+                return json.loads(response.read())
+        except Exception:
+            return {"session": {"status": "runtime_unavailable", "sharing": False}, "models": []}
+
+    def chatgpt_action(self, action: str) -> dict:
+        if not self.chatgpt_configured:
+            raise DomainError("Set CHL_CHATGPT_RUNTIME_KEY and start the local ChatGPT runtime.", 503)
+        key = self.settings.chatgpt_runtime_key.get_secret_value()
+        request = URLRequest(self.settings.chatgpt_runtime_url.rstrip("/") + "/" + action, data=b"{}", headers={"Content-Type": "application/json", "X-CHL-Runtime-Key": key}, method="POST")
+        try:
+            with urlopen(request, timeout=600 if action == "sign-in" else 10) as response:
+                return json.loads(response.read())
+        except Exception as error:
+            raise DomainError(f"ChatGPT connection action failed ({type(error).__name__}).", 503) from None
 
     def context(self, session: Session, league: League, request: AIRequest) -> tuple[str, set[int], str | None]:
         context = {"purpose": request.purpose, "league": league.name, "season": league.current_season, "phase": league.current_phase, "commissioner_notes": request.notes}
-        context["franchises"] = [{"id": team.id, "name": team.name} for team in session.scalars(select(Franchise).where(Franchise.league_id == league.id).order_by(Franchise.id))]
+        existing_franchises = session.scalars(select(Franchise).where(Franchise.league_id == league.id).order_by(Franchise.id)).all()
+        context["franchises"] = [{"id": team.id, "name": team.name, "abbreviation": team.abbreviation, "conference": team.conference or None, "character_universe": team.character_universe, "active": team.active} for team in existing_franchises]
         universe = None
         if request.franchise_id:
             team = LeagueService(session).require(Franchise, request.franchise_id)
@@ -83,6 +184,24 @@ class OptionalAIService:
                 context["public_negotiations"] = [{"id": trade.id, "offering_franchise_id": trade.offering_franchise_id, "receiving_franchise_id": trade.receiving_franchise_id, "offered_player_ids": trade.offered_player_ids, "requested_player_ids": trade.requested_player_ids, "status": trade.status, "public_reasoning": trade.public_reasoning} for trade in negotiations]
         if request.purpose in ("draft_prospects", "character_scouting", "strategy_explanation", "gm_dialogue") and not request.franchise_id:
             raise DomainError("Select a franchise for this request", 422)
+        if request.purpose == "founding_rosters":
+            if league.current_phase != "setup":
+                raise DomainError("AI founding rosters can only be generated during initial league setup")
+            active = [team for team in existing_franchises if team.active]
+            if len(active) != 16:
+                raise DomainError("Create all sixteen active franchises before generating the founding rosters")
+            has_roster = session.scalar(select(RosterMembership.id).join(Franchise).where(Franchise.league_id == league.id).limit(1))
+            has_gm = session.scalar(select(GeneralManager.id).join(Franchise, GeneralManager.current_franchise_id == Franchise.id).where(Franchise.league_id == league.id).limit(1))
+            if has_roster or has_gm:
+                raise DomainError("Founding AI generation is only available before any roster or GM is created")
+        if request.purpose == "draft_classes":
+            if league.current_phase != "offseason":
+                raise DomainError("AI draft classes can only be generated during the offseason")
+            operation = session.scalar(select(LeagueOperation).where(LeagueOperation.league_id == league.id, LeagueOperation.season == league.current_season, LeagueOperation.action == "offseason"))
+            if not operation or operation.result.get("stage") == "rules_review":
+                raise DomainError("Review and approve next-season rules before generating draft classes")
+            if len([team for team in existing_franchises if team.active]) != 16:
+                raise DomainError("A full league of sixteen active franchises is required for the annual draft")
         season = session.scalar(select(LeagueSeason).where(LeagueSeason.league_id == league.id).order_by(LeagueSeason.season.desc()))
         game_ids = set()
         if season:
@@ -103,8 +222,16 @@ class OptionalAIService:
         return text, game_ids, universe
 
     def generate(self, league_id: int, request: AIRequest) -> dict:
-        if not self.configured:
-            raise DomainError("Optional AI is unconfigured. Set OPENAI_API_KEY and CHL_AI_MODEL on the backend to enable explicit requests.", 503)
+        chatgpt = self.chatgpt_status() if self.chatgpt_configured else {"session": {"sharing": False}, "models": []}
+        chatgpt_ready = bool(chatgpt.get("session", {}).get("sharing"))
+        if not chatgpt_ready and not self.openai_configured:
+            raise DomainError("Optional AI is unavailable. Connect ChatGPT with plan usage enabled or configure OPENAI_API_KEY and CHL_AI_MODEL.", 503)
+        chatgpt_models = [item["slug"] for item in chatgpt.get("models", []) if isinstance(item, dict) and isinstance(item.get("slug"), str)]
+        selected_model = self.settings.ai_model
+        if chatgpt_ready:
+            if not chatgpt_models:
+                raise DomainError("ChatGPT plan usage is enabled, but no models are available for this connection.", 503)
+            selected_model = selected_model if selected_model in chatgpt_models else (chatgpt_models[0] if chatgpt_models else "")
         with self.factory() as session, write_transaction(session):
             league = LeagueService(session).require(League, league_id)
             prior = session.scalar(select(AIUsageRecord).where(AIUsageRecord.request_key == str(request.request_key)))
@@ -120,15 +247,22 @@ class OptionalAIService:
             # A UTF-8 byte upper bound plus output budget covers token counts
             # conservatively; reserve every bounded retry before external work.
             schema_bytes = len(json.dumps(AIContent.model_json_schema(), ensure_ascii=False).encode("utf8"))
-            allocation = (len((context + INSTRUCTIONS).encode("utf8")) + schema_bytes + 2048 + self.settings.ai_max_output_tokens) * (self.settings.ai_max_retries + 1)
+            output_budget = 16000 if request.purpose == "founding_rosters" else (12000 if request.purpose == "draft_classes" else self.settings.ai_max_output_tokens)
+            allocation = (len((context + INSTRUCTIONS).encode("utf8")) + schema_bytes + 2048 + output_budget) * (self.settings.ai_max_retries + 1)
             if calls >= self.settings.ai_daily_call_limit or reserved + allocation > self.settings.ai_daily_token_budget:
                 raise DomainError("This league has reached its daily AI usage limit", 429)
-            record = AIUsageRecord(league_id=league_id, season=league.current_season, purpose=request.purpose, model=self.settings.ai_model, status="pending", request_key=str(request.request_key), reserved_tokens=allocation)
+            record = AIUsageRecord(league_id=league_id, season=league.current_season, purpose=request.purpose, model=selected_model or None, status="pending", request_key=str(request.request_key), reserved_tokens=allocation)
             session.add(record)
             session.flush()
             usage_id = record.id
         try:
-            result = self.provider.generate(INSTRUCTIONS, context, self.settings)
+            provider = self.provider if self.provider is not None else (ChatGPTPlanProvider() if chatgpt.get("session", {}).get("sharing") else OpenAINarrativeProvider())
+            instructions = INSTRUCTIONS
+            if isinstance(provider, ChatGPTPlanProvider):
+                instructions += " Return only a valid JSON object matching this exact schema; include every field and use empty arrays when needed: " + json.dumps(AIContent.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+            output_tokens = 16000 if request.purpose == "founding_rosters" else (12000 if request.purpose == "draft_classes" else self.settings.ai_max_output_tokens)
+            provider_settings = self.settings.model_copy(update={"ai_max_output_tokens": output_tokens, "ai_timeout_seconds": max(300, self.settings.ai_timeout_seconds)}) if request.purpose in ("founding_rosters", "draft_classes") else self.settings
+            result = provider.generate(instructions, context, provider_settings)
             content = AIContent.model_validate(result.content)
             if set(content.source_game_ids) - allowed_games:
                 raise ValueError("Unknown game evidence in narrative")
@@ -136,6 +270,64 @@ class OptionalAIService:
                 raise ValueError("Character proposals were not requested")
             if any(character.character_universe.casefold() != universe.casefold() for character in content.proposed_characters):
                 raise ValueError("Suggested characters do not match the approved franchise universe")
+            if content.proposed_franchises and request.purpose != "franchise_ideas":
+                raise ValueError("Franchise proposals were not requested")
+            if content.founding_rosters and request.purpose != "founding_rosters":
+                raise ValueError("Founding roster packages were not requested")
+            if content.draft_classes and request.purpose != "draft_classes":
+                raise ValueError("Draft classes were not requested")
+            if request.purpose == "franchise_ideas":
+                if not content.proposed_franchises:
+                    raise ValueError("No franchise ideas were returned")
+                existing = json.loads(context).get("franchises", [])
+                existing_names = {str(team["name"]).casefold() for team in existing}
+                existing_abbreviations = {str(team["abbreviation"]).casefold() for team in existing}
+                names, abbreviations = set(), set()
+                for idea in content.proposed_franchises:
+                    name, abbreviation = idea.name.casefold(), idea.abbreviation.casefold()
+                    if name in existing_names or name in names or abbreviation in existing_abbreviations or abbreviation in abbreviations:
+                        raise ValueError("A proposed franchise repeats an existing name or abbreviation")
+                    names.add(name)
+                    abbreviations.add(abbreviation)
+            if request.purpose == "founding_rosters":
+                context_data = json.loads(context)
+                expected = {row["id"]: row for row in context_data["franchises"] if row["active"]}
+                if len(content.founding_rosters) != 16 or {package.franchise_id for package in content.founding_rosters} != set(expected):
+                    raise ValueError("The AI must return exactly one complete founding roster for each active franchise")
+                identities = set()
+                with self.factory() as session:
+                    for package in content.founding_rosters:
+                        franchise = expected[package.franchise_id]
+                        universe = franchise["character_universe"].casefold()
+                        members = [*package.players, package.general_manager]
+                        if any(member.character_universe.casefold() != universe for member in members):
+                            raise ValueError(f"Every founding character for {franchise['name']} must match its universe")
+                        for member in members:
+                            name = member.name if hasattr(member, "name") else member.character_name
+                            key = identity(name, member.character_universe)
+                            if key in identities:
+                                raise ValueError("Founding characters must be unique across the league, including GMs")
+                            identities.add(key)
+                            if session.scalar(select(Player.id).where(Player.identity_key == key)) or session.scalar(select(GeneralManager.id).where(GeneralManager.identity_key == key)):
+                                raise ValueError("A generated founding character already exists in the league database")
+            if request.purpose == "draft_classes":
+                context_data = json.loads(context)
+                expected = {row["id"]: row for row in context_data["franchises"] if row["active"]}
+                if len(content.draft_classes) != 16 or {item.franchise_id for item in content.draft_classes} != set(expected):
+                    raise ValueError("The AI must return three draft prospects for every active franchise")
+                identities = set()
+                with self.factory() as session:
+                    for franchise_class in content.draft_classes:
+                        franchise = expected[franchise_class.franchise_id]
+                        for prospect in franchise_class.prospects:
+                            if prospect.character_universe.casefold() != franchise["character_universe"].casefold():
+                                raise ValueError(f"Every draft prospect for {franchise['name']} must match its universe")
+                            key = identity(prospect.name, prospect.character_universe)
+                            if " ".join(prospect.name.casefold().split()) == "wayne gretzky" or key in identities:
+                                raise ValueError("Draft identities must be unique and exclude Wayne Gretzky")
+                            identities.add(key)
+                            if session.scalar(select(Player.id).where(Player.identity_key == key)) or session.scalar(select(GeneralManager.id).where(GeneralManager.identity_key == key, GeneralManager.job_status == "active")):
+                                raise ValueError("A draft prospect already has a player career or active GM role")
             with self.factory() as session, write_transaction(session):
                 record = session.get(AIUsageRecord, usage_id)
                 record.status = "complete"
@@ -150,7 +342,8 @@ class OptionalAIService:
                 session.get(AIUsageRecord, usage_id).status = "failed"
                 league = session.get(League, league_id)
                 record_activity(session, "ai_request_failed", "An explicit optional AI request failed; no league records were changed.", league=league)
-            raise DomainError(f"Optional AI request failed ({type(error).__name__}). The reserved usage remains logged; no league data was generated.", 503) from None
+            detail = str(error)[:300] if isinstance(provider, ChatGPTPlanProvider) and isinstance(error, RuntimeError) else type(error).__name__
+            raise DomainError(f"Optional AI request failed ({detail}). The reserved usage remains logged; no league data was generated.", 503) from None
 
     def approve_story(self, league_id: int, usage_id: int, request: StoryApproval) -> LeagueStory:
         with self.factory() as session, write_transaction(session):
@@ -165,3 +358,102 @@ class OptionalAIService:
             session.add(story)
             record_activity(session, "story_approved", "The commissioner reviewed and accepted an AI-assisted story into the local league news archive.", league=league)
         return story
+
+    def generate_season_story(self, league_id: int) -> LeagueStory:
+        """Generate and archive a recap from recorded league evidence in one explicit action."""
+        from uuid import uuid4
+        result = self.generate(league_id, AIRequest(purpose="season_recap", request_key=uuid4()))
+        content = AIContent.model_validate(result["content"])
+        with self.factory() as session, write_transaction(session):
+            league = LeagueService(session).require(League, league_id)
+            usage = LeagueService(session).require(AIUsageRecord, result["usage_id"])
+            if usage.league_id != league.id or usage.purpose != "season_recap" or usage.status != "complete":
+                raise DomainError("The recap request is not a completed season story")
+            existing = session.scalar(select(LeagueStory).where(LeagueStory.usage_id == usage.id))
+            if existing:
+                return existing
+            season = session.scalar(select(LeagueSeason).where(LeagueSeason.league_id == league.id, LeagueSeason.season == usage.season))
+            if not season or season.status not in ("regular_complete", "playoffs_complete", "offseason_running", "offseason_complete"):
+                raise DomainError("A recap can only be archived after the recorded regular season is complete")
+            usage.result = usage.result | {"auto_archived": True}
+            story = LeagueStory(league_id=league.id, season=usage.season, usage_id=usage.id, title=content.title, body=content.body)
+            session.add(story)
+            record_activity(session, "story_auto_archived", f"AI usage {usage.id} produced a season recap grounded in recorded game evidence; no simulation records were changed.", league=league)
+        return story
+
+    def approve_founding_rosters(self, league_id: int, usage_id: int) -> dict:
+        with self.factory() as session, write_transaction(session):
+            leagues = LeagueService(session)
+            league = leagues.require(League, league_id)
+            usage = leagues.require(AIUsageRecord, usage_id)
+            if usage.league_id != league.id or usage.status != "complete" or usage.purpose != "founding_rosters" or not usage.result:
+                raise DomainError("Choose a completed founding-roster proposal from this league")
+            if usage.result.get("founding_approved"):
+                return {"approved": True, "franchises": 16, "players": 144, "general_managers": 16}
+            if league.current_phase != "setup":
+                raise DomainError("Founding rosters can only be approved during league setup")
+            teams = session.scalars(select(Franchise).where(Franchise.league_id == league.id, Franchise.active.is_(True)).order_by(Franchise.id)).all()
+            team_map = {team.id: team for team in teams}
+            if len(team_map) != 16 or session.scalar(select(RosterMembership.id).join(Franchise).where(Franchise.league_id == league.id).limit(1)):
+                raise DomainError("The league must have sixteen active franchises and no existing rosters")
+            if session.scalar(select(GeneralManager.id).join(Franchise, GeneralManager.current_franchise_id == Franchise.id).where(Franchise.league_id == league.id).limit(1)):
+                raise DomainError("Remove any manually assigned founding GMs before approving the AI package")
+            content = AIContent.model_validate(usage.result)
+            if len(content.founding_rosters) != 16 or {item.franchise_id for item in content.founding_rosters} != set(team_map):
+                raise DomainError("The AI package no longer matches this league's sixteen franchises")
+            all_keys: set[str] = set()
+            for package in content.founding_rosters:
+                team = team_map[package.franchise_id]
+                members = [*package.players, package.general_manager]
+                if any(member.character_universe.casefold() != team.character_universe.casefold() for member in members):
+                    raise DomainError(f"All generated characters for {team.name} must match its character universe")
+                for member in members:
+                    member_name = member.name if hasattr(member, "name") else member.character_name
+                    key = identity(member_name, member.character_universe)
+                    if key in all_keys or session.scalar(select(Player.id).where(Player.identity_key == key)) or session.scalar(select(GeneralManager.id).where(GeneralManager.identity_key == key)):
+                        raise DomainError("The founding proposal contains a character identity that already exists")
+                    all_keys.add(key)
+            for package in content.founding_rosters:
+                team = team_map[package.franchise_id]
+                for profile in package.players:
+                    key = identity(profile.name, profile.character_universe)
+                    player = Player(
+                        identity_key=key, name=profile.name, character_universe=profile.character_universe,
+                        primary_position=profile.primary_position, secondary_positions=profile.secondary_positions,
+                        archetype=profile.archetype, overall_rating=profile.overall_rating,
+                        potential_rating=profile.potential_rating, league_experience=0, career_status="active",
+                    )
+                    self._add_player_ratings(session, player, profile, league.current_season)
+                    session.flush()
+                    leagues.assign_roster(player, team.id, profile.assigned_position, league.current_season)
+                    record_activity(session, "roster_assigned", f"{player.name} joined {team.name} at {profile.assigned_position} as part of the approved founding roster.", league=league, franchise_id=team.id, player_id=player.id)
+                profile = package.general_manager
+                key = identity(profile.character_name, profile.character_universe)
+                gm = GeneralManager(
+                    identity_key=key, character_name=profile.character_name,
+                    character_universe=profile.character_universe, current_franchise_id=team.id,
+                    former_player_id=None, executive_experience=0, archetype=profile.archetype,
+                    job_status="active",
+                )
+                session.add(gm)
+                session.flush()
+                gm.attributes = GeneralManagerAttributes(gm_id=gm.id, **profile.attributes.model_dump())
+                session.add(GeneralManagerPrivateProfile(gm_id=gm.id, preferences=initial_preferences(gm.identity_key, gm.archetype)))
+                session.add(GeneralManagerTenure(gm_id=gm.id, franchise_id=team.id, started_season=league.current_season))
+                record_activity(session, "gm_appointed", f"{gm.character_name} was appointed general manager of {team.name} from its approved AI-generated founding package.", league=league, franchise_id=team.id, gm_id=gm.id)
+            usage.result = usage.result | {"founding_approved": True}
+            record_activity(session, "founding_ai_approved", "The commissioner approved the AI-generated founding rosters and supporting-character general managers for all sixteen franchises.", league=league)
+        return {"approved": True, "franchises": 16, "players": 144, "general_managers": 16}
+
+    @staticmethod
+    def _add_player_ratings(session, player: Player, profile, season: int) -> None:
+        from app.simulation.policy import SKATER_ATTRIBUTES
+        attributes = {item.attribute: item.value for item in profile.attributes}
+        session.add(player)
+        player.attributes.append(PlayerAttributes(
+            season=season, **{key: attributes[key] for key in SKATER_ATTRIBUTES},
+            overall_rating=profile.overall_rating, potential_rating=profile.potential_rating,
+        ))
+        if profile.goalie_attributes:
+            goalie = {item.attribute: item.value for item in profile.goalie_attributes}
+            player.goalie_attributes.append(GoalieAttributes(season=season, **goalie))
