@@ -198,6 +198,9 @@ class GeneralManagerTenure(Base):
     franchise_id: Mapped[int] = mapped_column(ForeignKey("franchises.id"), index=True)
     started_season: Mapped[int] = mapped_column(Integer)
     ended_season: Mapped[int | None] = mapped_column(Integer)
+    contracted_through_season: Mapped[int | None] = mapped_column(
+        Integer, default=lambda context: context.get_current_parameters()["started_season"] + 2,
+    )
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     end_reason: Mapped[str | None] = mapped_column(String(20))
@@ -223,3 +226,4 @@ from app.models.seasons import DevelopmentReview, LeagueOperation, LeagueRulesVe
 from app.models.transactions import AIUsageRecord, DraftProspect, DraftSelection, LeagueStory, TradeNegotiationRecord  # noqa: E402
 from app.models.awards import SeasonAward  # noqa: E402
 from app.models.statistics import PlayerGameStatistics  # noqa: E402
+from app.models.jobs import WorkflowJob  # noqa: E402

@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../api/client'
@@ -20,5 +21,5 @@ export function Settings() {
 
 export function LeagueHistory() {
   const {league, isPending, error} = useLeague()
-  return <State loading={isPending} error={error}><PageHeader label="THE RECORD BOOK" title="League history">Every season deserves to be remembered.</PageHeader>{league ? <><HistoricalRecords key={league.id} leagueId={league.id}/><Panel title="Commissioner activity" label={league.name}><ActivityFeed key={league.id} scope="leagues" id={league.id} paged/></Panel></> : <Empty title="Greatness needs a first chapter.">Create a league to begin a lasting history.</Empty>}</State>
+  return <State loading={isPending} error={error}><PageHeader label="THE RECORD BOOK" title="League history" action={<Link className="button subtle" to="/newsroom#recap-archive">Recap archive</Link>}>Every season deserves to be remembered.</PageHeader>{league ? <><HistoricalRecords key={league.id} leagueId={league.id}/><Panel title="Commissioner activity" label={league.name}><ActivityFeed key={league.id} scope="leagues" id={league.id} paged/></Panel></> : <Empty title="Greatness needs a first chapter.">Create a league to begin a lasting history.</Empty>}</State>
 }

@@ -2,6 +2,7 @@
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
+from collections.abc import Callable
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -11,7 +12,7 @@ from app.repositories.directory import DirectoryRepository
 from app.schemas.seasons import RulesApproval, RunPhase
 from app.services.activity import record_activity
 from app.services.league import DomainError, LeagueService, write_transaction
-from app.simulation.game import ENGINE_VERSION, PlayedGame, RatedPlayer, TeamLineup, player_statistics, simulate_game
+from app.simulation.game import ENGINE_VERSION, SUPPORTED_ENGINE_VERSIONS, PlayedGame, RatedPlayer, TeamLineup, player_statistics, simulate_game
 from app.simulation.policy import GOALIE_ATTRIBUTES, POSITIONS, SKATER_ATTRIBUTES, RulesProposal, game_seed
 from app.simulation.schedule import schedule_games
 from app.simulation.standings import aggregate_players, standings, validate_season
@@ -128,7 +129,7 @@ class SeasonService:
                 approved = session.scalar(select(LeagueRulesVersion).where(LeagueRulesVersion.league_id == league_id, LeagueRulesVersion.status == "approved").order_by(LeagueRulesVersion.version.desc()))
                 if not approved:
                     raise DomainError("Approve a reviewed rules proposal before simulation")
-                season = LeagueSeason(league_id=league_id, season=league.current_season, rules_id=approved.id, random_seed=request.seed, engine_version=ENGINE_VERSION, status="regular_running")
+                season = LeagueSeason(league_id=league_id, season=league.current_season, rules_id=approved.id, random_seed=request.seed, engine_version=approved.calibration_report["engine_version"], status="regular_running")
                 session.add(season)
                 session.flush()
                 policy = RulesProposal.from_payload(approved.proposal)
@@ -168,13 +169,33 @@ class SeasonService:
         available = {player.id: player for player in players if player.career_status == "active" and player.id not in injured}
         candidates = {}
         for position in POSITIONS:
-            incumbent = next((p for p in available.values() if memberships[p.id].assigned_position == position), None)
-            alternatives = [p for p in available.values() if memberships[p.id].assigned_position.startswith("B") and position in [p.primary_position, *p.secondary_positions]]
+            eligible = [p for p in available.values() if position in (p.primary_position, *p.secondary_positions) and (position != "G" or any(a.season == season.season for a in p.goalie_attributes))]
+            incumbent = next((p for p in eligible if memberships[p.id].assigned_position == position), None)
+            alternatives = [p for p in eligible if incumbent is None or p.id != incumbent.id]
             candidates[position] = ([incumbent.id] if incumbent else []) + [p.id for p in sorted(alternatives, key=lambda p: (-p.overall_rating, p.id))]
         matching = match_lineup(candidates)
         if matching is None:
+            # The GM first exhausts natural/secondary-position options. If
+            # those cannot produce six skaters, use a healthy bench skater in
+            # an emergency out-of-position role. Goalie is never filled by a
+            # skater; a healthy rated goalie remains mandatory.
+            emergency_bench = [
+                player for player in available.values()
+                if memberships[player.id].assigned_position in ("B1", "B2", "B3")
+                and player.primary_position != "G"
+            ]
+            emergency_bench.sort(key=lambda player: (-player.overall_rating, player.id))
+            for position in POSITIONS:
+                if position == "G":
+                    continue
+                eligible_ids = set(candidates[position])
+                candidates[position].extend(
+                    player.id for player in emergency_bench if player.id not in eligible_ids
+                )
+            matching = match_lineup(candidates)
+        if matching is None:
             missing = ", ".join(position for position, options in candidates.items() if not options) or "a complete set of distinct eligible starters"
-            raise DomainError(f"{team.name} needs healthy starters at {missing}. Review its lineup and injuries.")
+            raise DomainError(f"{team.name} needs healthy starters at {missing}. Review its lineup and injuries. No eligible or emergency bench substitution is available; play is paused without changing the roster or injury duration.")
         chosen = {position: available[player_id] for position, player_id in matching.items()}
         used = set(matching.values())
         def rated(player):
@@ -191,15 +212,15 @@ class SeasonService:
     def play(self, session: Session, league: League, season: LeagueSeason, game: SeasonGame) -> None:
         if game.played_at is not None:
             return
-        if season.engine_version != ENGINE_VERSION:
+        if season.engine_version not in SUPPORTED_ENGINE_VERSIONS:
             raise DomainError("This season requires a different engine version; do not silently change replay rules")
         home = session.get(Franchise, game.home_franchise_id)
         away = session.get(Franchise, game.away_franchise_id)
         home_lineup, away_lineup = self.lineup(session, home, season), self.lineup(session, away, season)
         rule = session.get(LeagueRulesVersion, season.rules_id)
         policy = RulesProposal.from_payload(rule.proposal)
-        result = simulate_game(home_lineup, away_lineup, game.random_seed, policy, game.competition == "playoffs")
-        game.payload = result.payload() | {"inputs": {"home": asdict(home_lineup), "away": asdict(away_lineup)}, "rules_fingerprint": rule.fingerprint, "engine_version": ENGINE_VERSION}
+        result = simulate_game(home_lineup, away_lineup, game.random_seed, policy, game.competition == "playoffs", engine_version=season.engine_version)
+        game.payload = result.payload() | {"inputs": {"home": asdict(home_lineup), "away": asdict(away_lineup)}, "rules_fingerprint": rule.fingerprint, "engine_version": season.engine_version}
         game.played_at = utcnow()
         statistics = player_statistics(result)
         for player_id, team_id, goalie in result.participants:
@@ -251,7 +272,7 @@ class SeasonService:
         session.flush()
         return game
 
-    def run(self, league_id: int, action: str, request: RunPhase) -> LeagueOperation:
+    def run(self, league_id: int, action: str, request: RunPhase, should_cancel: Callable[[], bool] | None = None) -> LeagueOperation:
         checkpoint = None
         if self.data_dir is not None:
             from app.services.checkpoints import CheckpointService
@@ -275,7 +296,7 @@ class SeasonService:
                 available = checkpoint.boundary_available(session, league, request.expected_season, phase)
             if available:
                 checkpoint.create(league_id, request.expected_season, phase, request.seed)
-        result = self.execute(league_id, action, operation_id)
+        result = self.execute(league_id, action, operation_id, should_cancel=should_cancel)
         if checkpoint is not None and result.status == "complete":
             phase = "end_regular" if action == "regular" else "end_playoffs"
             with self.factory() as session:
@@ -284,9 +305,11 @@ class SeasonService:
                 checkpoint.create(league_id, result.season, phase, request.seed)
         return result
 
-    def execute(self, league_id: int, action: str, operation_id: int) -> LeagueOperation:
+    def execute(self, league_id: int, action: str, operation_id: int, should_cancel: Callable[[], bool] | None = None) -> LeagueOperation:
         while True:
             try:
+                if should_cancel is not None and should_cancel():
+                    raise DomainError("Simulation cancelled at a completed-game boundary; completed games are preserved. Resume this phase to continue.")
                 with self.factory() as session, write_transaction(session):
                     operation = session.get(LeagueOperation, operation_id)
                     if operation.status == "complete":

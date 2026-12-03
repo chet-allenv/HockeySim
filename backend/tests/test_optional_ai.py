@@ -1,6 +1,8 @@
 from io import BytesIO
 from urllib.error import HTTPError
 from uuid import uuid4
+import json
+import time
 
 from pydantic import SecretStr
 
@@ -23,7 +25,21 @@ class FakeProvider:
         self.calls += 1
         self.contexts.append(context)
         content = self.content or AIContent(title="Synthetic strategy draft", body="This synthetic test draft uses public franchise context.", facts=[], source_game_ids=[], proposed_characters=[])
+        scope = json.loads(context)
+        if scope.get("generation_scope"):
+            team_id = scope["franchise"]["id"]
+            content = content.model_copy(update={"founding_rosters": [item for item in content.founding_rosters if item.franchise_id == team_id], "draft_classes": [item for item in content.draft_classes if item.franchise_id == team_id]})
         return ProviderResult(content, 30, 50)
+
+
+def wait_for_job(client, league_id, job_id):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        job = client.get(f"/api/v1/leagues/{league_id}/jobs/{job_id}").json()
+        if job["status"] in ("complete", "blocked", "cancelled"):
+            return job
+        time.sleep(.02)
+    raise AssertionError(f"Job {job_id} did not finish: {job}")
 
 
 def test_chatgpt_runtime_http_error_keeps_provider_reason_for_commissioner():
@@ -63,6 +79,24 @@ def test_structured_ai_is_idempotent_bounded_and_requires_story_review(client, l
     approval = client.post(f"{prefix}/ai/requests/{usage_id}/approve-story", json={"title": "Reviewed title", "body": "Commissioner-reviewed local text.", "facts_reviewed": True})
     assert approval.status_code == 200, approval.text
     assert len(client.get(f"{prefix}/stories").json()) == 1
+
+
+def test_roster_identity_brief_is_sent_as_franchise_context(client, league, franchise):
+    brief = "Characters from the original books only; prioritize Hogwarts students with a Quidditch connection."
+    updated = client.patch(f"/api/v1/franchises/{franchise['id']}", json={"description": brief})
+    assert updated.status_code == 200, updated.text
+
+    provider = FakeProvider()
+    client.app.state.ai_provider = provider
+    client.app.state.settings.openai_api_key = SecretStr("test-key-not-real")
+    client.app.state.settings.ai_model = "synthetic-test-model"
+    response = client.post(f"/api/v1/leagues/{league['id']}/ai/requests", json={
+        "purpose": "strategy_explanation", "request_key": str(uuid4()), "franchise_id": franchise["id"],
+    })
+    assert response.status_code == 200, response.text
+    context = json.loads(provider.contexts[0])
+    assert context["franchise"]["description"] == brief
+    assert context["franchises"][0]["description"] == brief
 
 
 def test_chatgpt_plan_usage_must_be_enabled_before_requests_are_available(client, league):
@@ -143,9 +177,11 @@ def test_founding_package_generates_and_approves_144_theme_players_and_supportin
     client.app.state.ai_provider = FakeProvider(content)
     client.app.state.settings.openai_api_key = SecretStr("test-key-not-real")
     client.app.state.settings.ai_model = "synthetic-test-model"
-    generation = client.post(f"{prefix}/ai/requests", json={"purpose": "founding_rosters", "request_key": str(uuid4())})
-    assert generation.status_code == 200, generation.text
-    usage_id = generation.json()["usage_id"]
+    generation = client.post(f"{prefix}/jobs/founding-rosters", json={"expected_season": 1, "request_key": str(uuid4())})
+    assert generation.status_code == 202, generation.text
+    job = wait_for_job(client, league["id"], generation.json()["id"])
+    assert job["status"] == "complete", job
+    usage_id = job["result"]["usage_id"]
     approved = client.post(f"{prefix}/ai/requests/{usage_id}/approve-founding-rosters")
     assert approved.status_code == 200, approved.text
     assert approved.json() == {"approved": True, "franchises": 16, "players": 144, "general_managers": 16}
@@ -249,11 +285,18 @@ def test_automated_offseason_generates_draft_gm_picks_lineups_and_advances(clien
     client.app.state.ai_provider = FakeProvider(AIContent(title="Annual draft class", body="Three eligible candidates for each franchise.", facts=[], source_game_ids=[], proposed_characters=[], draft_classes=draft_classes))
     client.app.state.settings.openai_api_key = SecretStr("test-key-not-real")
     client.app.state.settings.ai_model = "synthetic-test-model"
-    response = client.post(f"/api/v1/leagues/{league['id']}/offseason/automate", json={"expected_season": 1, "request_key": str(uuid4()), "seed": 42})
-    assert response.status_code == 200, response.text
-    assert response.json()["complete"] is True
-    assert response.json()["draft_selections"] == 16
-    assert response.json()["automated_lineups"] == 16
+    payload = {"expected_season": 1, "request_key": str(uuid4()), "seed": 42}
+    response = client.post(f"/api/v1/leagues/{league['id']}/offseason/automate", json=payload)
+    assert response.status_code == 202, response.text
+    job_id = response.json()["id"]
+    duplicate = client.post(f"/api/v1/leagues/{league['id']}/offseason/automate", json=payload)
+    assert duplicate.status_code == 202, duplicate.text
+    assert duplicate.json()["id"] == job_id
+    job = wait_for_job(client, league["id"], job_id)
+    assert job["status"] == "complete", job
+    assert job["result"]["complete"] is True
+    assert job["result"]["draft_selections"] == 16
+    assert job["result"]["automated_lineups"] == 16
     assert client.get(f"/api/v1/leagues/{league['id']}").json()["current_season"] == 2
     assert len(client.get(f"/api/v1/leagues/{league['id']}/draft?season=2").json()["selections"]) == 16
     assert all(team["roster_count"] == 9 and team["general_manager_id"] for team in client.get(f"/api/v1/franchises?league_id={league['id']}").json())

@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 import { api } from '../api/client'
 import { managementAPI } from '../api/management'
 import { Empty, Panel, State } from '../components/ui'
+import { Pagination } from '../components/Pagination'
 import type { Franchise, LineupEntry, Membership, Player, Slot } from '../types'
 
 const slots: Slot[] = ['C', 'LW', 'RW', 'LD', 'RD', 'G', 'B1', 'B2', 'B3']
@@ -32,7 +33,10 @@ export function FoundingAssignment({team, players}: {team: Franchise; players: P
   const cache = useQueryClient()
   const [playerId, setPlayerId] = useState('')
   const [slot, setSlot] = useState<Slot>('B1')
+  const [playerSearch, setPlayerSearch] = useState('')
+  const [playerPosition, setPlayerPosition] = useState('')
   const candidates = players.filter(p => p.career_status === 'active' && !p.current_franchise_id && p.character_universe.toLowerCase() === team.character_universe.toLowerCase())
+  const visibleCandidates = candidates.filter(player => player.name.toLowerCase().includes(playerSearch.toLowerCase()) && (!playerPosition || player.primary_position === playerPosition)).slice(0, 10)
   const player = candidates.find(p => p.id === Number(playerId))
   const mutation = useMutation({
     mutationFn: () => api.assignPlayer(Number(playerId), {expected_membership_id: null, franchise_id: team.id, assigned_position: slot}),
@@ -40,7 +44,7 @@ export function FoundingAssignment({team, players}: {team: Franchise; players: P
   })
   const occupied = team.roster_count >= 9
   return <form className="founding-assignment" onSubmit={event => {event.preventDefault(); mutation.mutate()}}>
-    <label>Unassigned founding player<select aria-label="Unassigned founding player" required value={playerId} disabled={mutation.isPending || occupied} onChange={event => {setPlayerId(event.target.value); setSlot('B1'); mutation.reset()}}><option value="">{occupied ? 'Roster is full' : 'Choose a player'}</option>{candidates.map(p => <option key={p.id} value={p.id}>{p.name} · {p.primary_position}</option>)}</select></label>
+    <label>Find player<input aria-label="Search unassigned founding players" value={playerSearch} onChange={event => {setPlayerSearch(event.target.value); setPlayerId('')}} placeholder="Search player name"/></label><label>Position<select aria-label="Filter unassigned founding players by position" value={playerPosition} onChange={event => {setPlayerPosition(event.target.value); setPlayerId('')}}><option value="">All positions</option>{['C', 'LW', 'RW', 'LD', 'RD', 'G'].map(position => <option key={position}>{position}</option>)}</select></label><label>Unassigned founding player<select aria-label="Unassigned founding player" required value={playerId} disabled={mutation.isPending || occupied} onChange={event => {setPlayerId(event.target.value); setSlot('B1'); mutation.reset()}}><option value="">{occupied ? 'Roster is full' : 'Choose a player'}</option>{visibleCandidates.map(p => <option key={p.id} value={p.id}>{p.name} · {p.primary_position}</option>)}</select><small className="muted">Showing up to 10 matches from {candidates.length} eligible players.</small></label>
     <label>Roster slot<select aria-label="New player roster slot" value={slot} disabled={mutation.isPending || occupied} onChange={event => setSlot(event.target.value as Slot)}>{eligibleSlots(player).map(position => <option key={position}>{position}</option>)}</select></label>
     <button className="button primary" type="submit" disabled={!playerId || occupied || mutation.isPending}>{mutation.isPending ? 'Assigning…' : 'Assign player'}</button>
     {mutation.error && <p role="alert" className="form-error">{mutation.error.message}</p>}
@@ -49,10 +53,35 @@ export function FoundingAssignment({team, players}: {team: Franchise; players: P
 }
 
 export function MembershipHistory({kind, id, players}: {kind: 'franchises' | 'players'; id: string; players?: Player[]}) {
+  const [search, setSearch] = useState('')
+  const [position, setPosition] = useState('')
+  const [historySeason, setHistorySeason] = useState('')
+  const [offset, setOffset] = useState(0)
   const history = useQuery({queryKey: ['roster-history', kind, id], queryFn: () => api.rosterHistory(kind, id)})
   const teams = useQuery({queryKey: ['all-franchises'], queryFn: () => api.franchises()})
+  const allDisplayRows: (Membership & {seasons: number[]})[] = (() => {
+    const entries = history.data ?? []
+    if (kind === 'players') return [...entries].reverse().map(entry => ({...entry, seasons: [entry.season]}))
+    const byPlayer = new Map<number, Membership[]>()
+    for (const entry of entries) byPlayer.set(entry.player_id, [...(byPlayer.get(entry.player_id) ?? []), entry])
+    return [...byPlayer.values()].map(playerEntries => {
+      const latest = [...playerEntries].sort((a, b) => b.season - a.season || b.id - a.id)[0]
+      return {...latest, seasons: [...new Set(playerEntries.map(entry => entry.season))].sort((a, b) => a - b)}
+    }).sort((a, b) => b.season - a.season || b.id - a.id)
+  })()
+  const filteredRows = allDisplayRows.filter(entry => {
+    const player = players?.find(item => item.id === entry.player_id)
+    const team = teams.data?.find(item => item.id === entry.franchise_id)
+    const searchable = kind === 'franchises' ? `${player?.name ?? ''} ${player?.character_universe ?? ''}` : `${team?.name ?? ''} ${team?.abbreviation ?? ''}`
+    return searchable.toLowerCase().includes(search.toLowerCase())
+      && (!position || entry.assigned_position === position)
+      && (!historySeason || entry.seasons.includes(Number(historySeason)))
+  })
+  const displayRows = filteredRows.slice(offset, offset + 10)
   return <Panel title="Roster history" label="PRESERVED AFFILIATIONS"><State loading={history.isPending || teams.isPending} error={history.error || teams.error}>
-    {history.data?.length ? <div className="table-wrap"><table><thead><tr>{kind === 'franchises' && <th>Player</th>}<th>Franchise</th><th>Season</th><th>Slot</th><th>From</th><th>Through</th></tr></thead><tbody>{[...history.data].reverse().map(m => <tr key={m.id}>{kind === 'franchises' && <td><Link to={`/players/${m.player_id}`}>{players?.find(p => p.id === m.player_id)?.name ?? `Player ${m.player_id}`}</Link></td>}<td><Link to={`/franchises/${m.franchise_id}`}>{teams.data?.find(t => t.id === m.franchise_id)?.name ?? `Franchise ${m.franchise_id}`}</Link></td><td>{m.season}</td><td>{m.assigned_position}</td><td>{m.start_date}</td><td>{m.end_date ?? 'Current'}</td></tr>)}</tbody></table></div> : <Empty title="No roster assignments yet.">Assignments and lineup changes will appear here as they happen.</Empty>}
+    <div className="roster-browser-controls"><label>{kind === 'franchises' ? 'Find player' : 'Find franchise'}<input aria-label="Filter roster history" value={search} onChange={event => {setSearch(event.target.value); setOffset(0)}} placeholder={kind === 'franchises' ? 'Search player' : 'Search franchise'}/></label><label>Position<select aria-label="Filter roster history by position" value={position} onChange={event => {setPosition(event.target.value); setOffset(0)}}><option value="">All positions</option>{['C', 'LW', 'RW', 'LD', 'RD', 'G', 'B1', 'B2', 'B3'].map(slot => <option key={slot}>{slot}</option>)}</select></label><label>Season<select aria-label="Filter roster history by season" value={historySeason} onChange={event => {setHistorySeason(event.target.value); setOffset(0)}}><option value="">All seasons</option>{[...new Set(allDisplayRows.flatMap(entry => entry.seasons))].sort((a, b) => b - a).map(season => <option key={season}>{season}</option>)}</select></label><span className="muted">{filteredRows.length} entries · 10 per page</span></div>
+    {displayRows.length ? <div className="table-wrap"><table><thead><tr>{kind === 'franchises' && <th>Player</th>}<th>Franchise</th><th>Seasons</th><th>Slot</th><th>From</th><th>Through</th></tr></thead><tbody>{displayRows.map(m => <tr key={kind === 'franchises' ? m.player_id : m.id}>{kind === 'franchises' && <td><Link to={`/players/${m.player_id}`}>{players?.find(p => p.id === m.player_id)?.name ?? `Player ${m.player_id}`}</Link></td>}<td><Link to={`/franchises/${m.franchise_id}`}>{teams.data?.find(t => t.id === m.franchise_id)?.name ?? `Franchise ${m.franchise_id}`}</Link></td><td>{m.seasons.join(', ')}</td><td>{m.assigned_position}</td><td>{m.start_date}</td><td>{m.end_date ?? 'Current'}</td></tr>)}</tbody></table></div> : <Empty title="No roster assignments match these filters.">Try a different player name or position.</Empty>}
+    <Pagination offset={offset} count={filteredRows.length - offset} pageSize={10} label="Roster history pages" onChange={setOffset}/>
   </State></Panel>
 }
 

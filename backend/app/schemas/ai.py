@@ -129,6 +129,16 @@ class FranchiseDraftClass(BaseModel):
         return self
 
 
+GMStrategy = Literal['balanced', 'win-now', 'rebuild', 'retool', 'prospect accumulation', 'veteran preference', 'defense-first', 'offense-first', 'goaltending emphasis', 'opportunistic', 'loyal', 'risk-averse', 'aggressive']
+
+
+class StrategyDecision(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    franchise_id: int = Field(gt=0)
+    strategy: GMStrategy
+    rationale: str = Field(min_length=1, max_length=600)
+
+
 class AIContent(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str = Field(min_length=1, max_length=200)
@@ -139,10 +149,11 @@ class AIContent(BaseModel):
     proposed_franchises: list[SuggestedFranchise] = Field(default_factory=list, max_length=3)
     founding_rosters: list[FoundingFranchisePackage] = Field(default_factory=list, max_length=16)
     draft_classes: list[FranchiseDraftClass] = Field(default_factory=list, max_length=16)
+    strategy_decision: StrategyDecision | None = None
 
 
 class AIRequest(Schema):
-    purpose: Literal["season_recap", "hockey_news", "gm_dialogue", "strategy_explanation", "character_scouting", "draft_prospects", "franchise_ideas", "founding_rosters", "draft_classes"]
+    purpose: Literal["season_recap", "hockey_news", "gm_dialogue", "strategy_explanation", "character_scouting", "draft_prospects", "franchise_ideas", "founding_rosters", "draft_classes", "gm_strategy"]
     request_key: UUID
     franchise_id: int | None = Field(default=None, gt=0)
     notes: str = Field(default="", max_length=1000)

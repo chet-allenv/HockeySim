@@ -82,7 +82,8 @@ class CheckpointService:
             if not self.boundary_available(session, league, season, phase):
                 raise DomainError("This historical boundary has already advanced; its original checkpoint cannot be fabricated from later state")
             path = self.target("backups", f"league-{league_id}-season-{season}-{phase}-{uuid4().hex}.sqlite3")
-            checkpoint = SimulationCheckpoint(league_id=league_id, season=season, phase=phase, engine_version=ENGINE_VERSION, random_seed=seed, database_backup_path=str(path), validation_status="pending")
+            recorded = session.scalar(select(LeagueSeason).where(LeagueSeason.league_id == league_id, LeagueSeason.season == season))
+            checkpoint = SimulationCheckpoint(league_id=league_id, season=season, phase=phase, engine_version=recorded.engine_version, random_seed=recorded.random_seed, database_backup_path=str(path), validation_status="pending")
             session.add(checkpoint)
             session.flush()
             checkpoint_id = checkpoint.id

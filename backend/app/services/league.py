@@ -323,8 +323,8 @@ class LeagueService:
                     issue("roster_eligibility", f"{player.name} has an invalid current roster assignment.", team.id)
                 if member.assigned_position == "G" and not any(a.season == league.current_season for a in player.goalie_attributes):
                     issue("goalie_ratings", f"{player.name} needs current goalie attributes.", team.id)
-        from app.simulation.game import ENGINE_VERSION
+        from app.simulation.game import SUPPORTED_ENGINE_VERSIONS
         approved = self.session.scalar(select(LeagueRulesVersion).where(LeagueRulesVersion.league_id == league.id, LeagueRulesVersion.status == "approved").order_by(LeagueRulesVersion.version.desc()))
-        if not approved or not approved.calibration_report or approved.calibration_report.get("engine_version") != ENGINE_VERSION or approved.calibration_report.get("rules_fingerprint") != approved.fingerprint:
+        if not approved or not approved.calibration_report or not approved.calibration_report.get("valid") or approved.calibration_report.get("engine_version") not in SUPPORTED_ENGINE_VERSIONS or approved.calibration_report.get("rules_fingerprint") != approved.fingerprint:
             issue("rules_review", "Review and approve a versioned rules proposal, founding identities/ratings, and a successful test-season report before simulation.")
         return ValidationReport(league_id=league.id, ready=not issues, issues=issues)

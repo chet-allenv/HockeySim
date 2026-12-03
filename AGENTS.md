@@ -11,3 +11,9 @@ Read docs/LEAGUE_RULES.md before changing domain behavior. It is the commissione
 - Keep generated databases, exports, backups, secrets, and dependencies out of Git. Do not make automatic OpenAI requests.
 - Simulation must derive results from events; do not fabricate statistics or implement random-score placeholders.
 - Local-only application: no cloud infrastructure. Validate changes and state verification limits honestly.
+
+- Coordinate refactor ownership in docs/AGENT_EXECUTION_PLAN.md. Shared schema changes have one owner; independently review integrated work and preserve uncommitted changes.
+- Durable workflows require one local backend process per database. Protect manual mutations from active jobs, preserve stable stage/request identities, and test interruption after a domain commit before its progress receipt.
+- Never hold a write transaction across provider calls. Retain successful franchise results, account for failed attempts, and resume paid/provider work only after an explicit action.
+- Preserve supported historical engine implementations when simulation formulas change. New engine calibration requires commissioner review. A season selects its supported engine from the approved calibration, preserving legacy approvals; do not relabel historical checkpoints with the current engine.
+- Do not call a sparse history fixture fifty-season endurance. Report completed full cycles, fixture constraints, browser testing, mocked providers and live-provider tests separately.

@@ -20,7 +20,29 @@ class DirectoryRepository:
         return self.session.scalars(statement.order_by(model.id).offset(offset).limit(limit)).all()
 
     def roster(self, franchise_id: int):
-        return self.session.scalars(select(RosterMembership).where(RosterMembership.franchise_id == franchise_id, RosterMembership.end_date.is_(None), RosterMembership.roster_status == "active").order_by(RosterMembership.id)).all()
+        franchise = self.session.get(Franchise, franchise_id)
+        if franchise is None:
+            return []
+        # Older databases can contain an open membership for the same player
+        # in multiple seasons. Treat the newest open assignment in the league
+        # as authoritative so rosters and roster counts show each player once.
+        memberships = self.session.scalars(
+            select(RosterMembership)
+            .join(Franchise, Franchise.id == RosterMembership.franchise_id)
+            .where(
+                Franchise.league_id == franchise.league_id,
+                RosterMembership.end_date.is_(None),
+                RosterMembership.roster_status == "active",
+            )
+            .order_by(RosterMembership.season.desc(), RosterMembership.id.desc())
+        ).all()
+        latest_by_player = {}
+        for membership in memberships:
+            latest_by_player.setdefault(membership.player_id, membership)
+        return sorted(
+            (membership for membership in latest_by_player.values() if membership.franchise_id == franchise_id),
+            key=lambda membership: (membership.id),
+        )
 
     def roster_history(self, *, franchise_id: int | None = None, player_id: int | None = None, offset: int = 0, limit: int = 50):
         statement = select(RosterMembership)

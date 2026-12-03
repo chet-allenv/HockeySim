@@ -1,0 +1,114 @@
+.teams-directory {
+  display: block;
+}
+
+.directory-team-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+  gap: clamp(16px, 2vw, 24px);
+}
+
+.directory-team {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface, #fff);
+}
+
+.directory-team-link {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  padding: 20px;
+  border-radius: inherit;
+}
+
+.directory-team-link:hover .directory-team-name h2 {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.directory-team-link > svg {
+  color: var(--muted);
+}
+
+.directory-team-mark {
+  display: grid;
+  place-items: center;
+  width: 60px;
+  aspect-ratio: 1;
+  border: 2px solid;
+  border-radius: 12px;
+  color: white;
+  font-size: 13px;
+  font-weight: 800;
+  text-shadow: 0 1px 4px black, 0 0 3px black;
+}
+
+.directory-team-mark img {
+  width: 48px;
+  height: 48px;
+  object-fit: contain;
+}
+
+.directory-team-name h2 {
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.directory-team-name p,
+.directory-team-meta {
+  color: var(--muted);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.directory-team-name p {
+  margin: 4px 0 0;
+}
+
+.directory-team-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  grid-column: 1 / -1;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.directory-team-settings {
+  margin-bottom: 20px;
+}
+
+.directory-team-settings summary,
+.directory-team-options summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.directory-team-settings summary {
+  padding: 6px 0;
+  font-weight: 650;
+}
+
+.directory-team-settings[open] summary,
+.directory-team-options[open] summary {
+  margin-bottom: 12px;
+}
+
+.directory-team-options {
+  margin: 0 20px 16px;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+@media (max-width: 480px) {
+  .directory-team-link {
+    gap: 12px;
+    padding: 16px;
+  }
+  .directory-team-options {
+    margin-inline: 16px;
+  }
+}

@@ -1,7 +1,7 @@
-﻿# Implementation status
+# Implementation status
 
-Full roadmap source implementation is complete: founding management, commissioner reviewed rules, event simulation, seasons and playoffs, development and retirement, drafts, established free agency, GM decisions and trades, optional AI drafts, career history, exports, portraits, and verified checkpoint restore forks.
+Implemented source includes the preserved event-based league engine and historical records, plus persistent local jobs, coordinated offseason management, differentiated deterministic GM valuations, safe complete draft transactions, per-franchise resumable generation, founding-package corrections, phase-aware dashboard controls and a record-based newsroom.
 
-No live league data or identities were fabricated. Unresolved rules remain proposals until the commissioner reviews and approves them. No cloud services or automatic AI calls are used.
+The comprehensive refactor brief is not declared fully complete. See ROADMAP.md for remaining product scope, TECHNICAL_AUDIT.md for evidence, and VERIFICATION_REPORT.md for actual tests, endurance results and environment limits. The 50-season synthetic full-cycle run was paused at season 38 at the commissioner's request; a separate sparse 51-season history test is not a fifty-season full-cycle endurance test. The reconciled managed-roster scoring distribution showed elevated 100-point and 50-goal rates. Event-engine-5 now proposes less concentrated shots and fewer secondary assists, but remains uncalibrated and unapproved; the behavior remains unresolved until a later calibration and commissioner review.
 
-Backend tests and migrations have passed locally, including full-cycle simulation, restored-playoff continuation, and a sparse 51-season history fixture. TypeScript typecheck passed. The last frontend source additions require npm test and npm run build in the user's normal terminal because the managed terminal blocks esbuild child processes. See VERIFICATION.md.
+No real franchises or players were invented. League rule approval gates remain authoritative. No live AI requests, remote push or destructive data reset occurred in this refactor session.

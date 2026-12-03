@@ -5,7 +5,25 @@ from random import Random
 
 from app.simulation.policy import POSITIONS, RulesProposal
 
-ENGINE_VERSION = "event-engine-3"
+ENGINE_VERSION = "event-engine-5"
+SUPPORTED_ENGINE_VERSIONS = frozenset(("event-engine-3", "event-engine-4", ENGINE_VERSION))
+
+
+def shot_opportunity_weight(player: "RatedPlayer", reserve: bool = False) -> float:
+    """Give all skater positions access to shots; compress rating-based skew.
+
+    Engine 4 multiplied forwards by 1.25 and defense by .65, before applying
+    shooting. That concentrated goals among a small set of forwards. Engine 5
+    uses a mild shooting preference, independent of position, with a modest
+    workload discount for reserves. This is not a scoring cap.
+    """
+    shooting = player.attributes["shooting"]
+    return max(.5, 1 + (shooting - 75) / 100) * (.9 if reserve else 1)
+
+
+def assist_probabilities() -> tuple[float, float]:
+    """Return primary/secondary assist chances for the engine-5 scoring model."""
+    return .75, .45
 
 
 @dataclass(frozen=True)
@@ -80,7 +98,15 @@ class PlayedGame:
         return cls(payload["home_id"], payload["away_id"], tuple(HockeyEvent(**(event | {"assists": tuple(event["assists"])})) for event in payload["events"]), tuple(tuple(participant) for participant in payload["participants"]), payload["decision"])
 
 
-def simulate_game(home: TeamLineup, away: TeamLineup, seed: int, policy: RulesProposal, playoff: bool = False) -> PlayedGame:
+def simulate_game(home: TeamLineup, away: TeamLineup, seed: int, policy: RulesProposal, playoff: bool = False, *, engine_version: str = ENGINE_VERSION) -> PlayedGame:
+    if engine_version == "event-engine-3":
+        from app.simulation.legacy_v3 import simulate_game as legacy_simulate
+        return legacy_simulate(home, away, seed, policy, playoff)
+    if engine_version == "event-engine-4":
+        from app.simulation.legacy_v4 import simulate_game as legacy_simulate
+        return legacy_simulate(home, away, seed, policy, playoff)
+    if engine_version != ENGINE_VERSION:
+        raise ValueError("Unsupported simulation engine version")
     home.validate()
     away.validate()
     if home.id == away.id or {p.id for p in [*home.starters.values(), *home.bench]} & {p.id for p in [*away.starters.values(), *away.bench]}:
@@ -98,6 +124,15 @@ def simulate_game(home: TeamLineup, away: TeamLineup, seed: int, policy: RulesPr
         if player:
             participants.add((player.id, team.id, player.id == team.starters["G"].id))
 
+    reserve_ids = {p.id for team in (home, away) for p in team.bench}
+
+    def stamina_adjustment(player: RatedPlayer, second: int, goalie: bool = False) -> float:
+        # Centered at the calibration roster. Low endurance matters progressively
+        # through regulation and overtime; reserves carry a smaller workload.
+        ratings = player.goalie_attributes if goalie else player.attributes
+        workload = .65 if player.id in reserve_ids else 1.0
+        return (ratings["stamina"] - 75) * min(second / 3600, 1.5) * .18 * workload
+
     def minute(start: int, sudden_death: bool = False) -> bool:
         actions = []
         for team, opponent in ((home, away), (away, home)):
@@ -107,7 +142,7 @@ def simulate_game(home: TeamLineup, away: TeamLineup, seed: int, policy: RulesPr
             if rng.random() < .025 * (125 - discipline) / 50 and available_penalty_candidates:
                 player = rng.choice(available_penalty_candidates)
                 actions.append((start, "penalty", team, opponent, player))
-            pressure = (sum(p.attributes["passing"] + p.attributes["skating"] for p in team.skaters()) - sum(p.attributes["defense"] + p.attributes["hockey_iq"] for p in opponent.skaters())) / 5000
+            pressure = (sum(p.attributes["passing"] + p.attributes["skating"] + .35 * (p.attributes["physicality"] - 75) + stamina_adjustment(p, start) for p in team.skaters()) - sum(p.attributes["defense"] + p.attributes["hockey_iq"] + .35 * (p.attributes["physicality"] - 75) + stamina_adjustment(p, start) for p in opponent.skaters())) / 5000
             strength_factor = max(.5, 1 + .13 * (len(penalties[opponent.id]) - len(penalties[team.id])))
             attempts = policy.attempts_per_minute * strength_factor * max(.7, 1 + pressure)
             count = int(attempts) + int(rng.random() < attempts % 1)
@@ -116,7 +151,7 @@ def simulate_game(home: TeamLineup, away: TeamLineup, seed: int, policy: RulesPr
                 skaters = [player for player in team.skaters() + reserves if penalty_until.get(player.id, 0) <= start]
                 if not skaters:
                     continue
-                weights = [max(1, p.attributes["shooting"] - 20) * (1.25 if p.position in ("C", "LW", "RW") else .65) * (.85 if p in reserves else 1) for p in skaters]
+                weights = [shot_opportunity_weight(p, reserve=p in reserves) for p in skaters]
                 player = rng.choices(skaters, weights=weights)[0]
                 actions.append((start + rng.randrange(60), "attempt", team, opponent, player))
         actions.sort(key=lambda action: action[0])
@@ -130,7 +165,7 @@ def simulate_game(home: TeamLineup, away: TeamLineup, seed: int, policy: RulesPr
                 continue
             if penalty_until.get(player.id, 0) > second:
                 continue
-            defense = sum(p.attributes["defense"] for p in opponent.skaters()) / 5
+            defense = sum(p.attributes["defense"] + stamina_adjustment(p, second) for p in opponent.skaters()) / 5
             block = max(.05, min(.3, .12 + (defense - 75) / 500))
             if rng.random() < block:
                 emit(second, "blocked_shot", team, player)
@@ -139,8 +174,10 @@ def simulate_game(home: TeamLineup, away: TeamLineup, seed: int, policy: RulesPr
                 emit(second, "missed_shot", team, player)
                 continue
             goalie = opponent.starters["G"]
-            goalie_quality = sum(goalie.goalie_attributes[key] for key in ("reflexes", "positioning", "glove", "blocking", "rebound_control")) / 5 + form[goalie.id]
-            attack = .55 * player.attributes["shooting"] + .2 * player.attributes["hockey_iq"] + .25 * player.attributes["skating"] + form[player.id]
+            # Save technique, lateral movement, rebound positioning and anticipation
+            # all contribute; stamina changes sustained effectiveness over time.
+            goalie_quality = sum(goalie.goalie_attributes[key] * weight for key, weight in (("reflexes", .23), ("positioning", .21), ("glove", .12), ("blocking", .12), ("rebound_control", .14), ("movement", .11), ("hockey_iq", .07))) + form[goalie.id] + stamina_adjustment(goalie, second, goalie=True)
+            attack = .55 * player.attributes["shooting"] + .2 * player.attributes["hockey_iq"] + .25 * player.attributes["skating"] + form[player.id] + stamina_adjustment(player, second)
             advantage = len(penalties[opponent.id]) - len(penalties[team.id])
             strength = "power_play" if advantage > 0 else "short_handed" if advantage < 0 else "even"
             probability = policy.scoring_probability * max(.35, 1 + (attack - goalie_quality) / 85 + (75 - defense) / 250 + advantage * .15)
@@ -153,7 +190,7 @@ def simulate_game(home: TeamLineup, away: TeamLineup, seed: int, policy: RulesPr
                 continue
             helpers = [p for p in [*team.skaters(), *team.bench] if p.id != player.id and p.position != "G" and penalty_until.get(p.id, 0) <= second]
             assists = []
-            for chance in (.82, .65):
+            for chance in assist_probabilities():
                 if helpers and rng.random() < chance:
                     helper = rng.choices(helpers, weights=[p.attributes["passing"] for p in helpers])[0]
                     assists.append(helper.id)
@@ -202,7 +239,7 @@ def simulate_game(home: TeamLineup, away: TeamLineup, seed: int, policy: RulesPr
     last_second = max(3600, max((event.second for event in events), default=elapsed))
     for team in (home, away):
         for player in team.starters.values():
-            probability = policy.injury_probability * (150 - player.attributes["stamina"]) / 75 * (player.injury_proneness + 25) / 75
+            probability = policy.injury_probability * (150 - (player.goalie_attributes if player.id == team.starters["G"].id else player.attributes)["stamina"]) / 75 * (player.injury_proneness + 25) / 75
             if rng.random() < probability:
                 emit(last_second + 1, "injury", team, player, duration=rng.randint(1, policy.injury_max_games))
     result = PlayedGame(home.id, away.id, tuple(events), tuple(sorted(participants)), decision)

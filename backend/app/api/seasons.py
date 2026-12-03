@@ -1,4 +1,6 @@
 from dataclasses import asdict
+import logging
+from types import SimpleNamespace
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
@@ -7,10 +9,11 @@ from sqlalchemy import select
 from app.api.routes import DB, Limit, Offset
 from app.models import League, LeagueOperation, LeagueRulesVersion, LeagueSeason, PlayerInjury, PlayoffSeries, SeasonGame, SimulationCheckpoint
 from app.schemas.seasons import GameOut, OperationOut, RulesApproval, RulesOut, RulesSubmission, RunPhase, SeasonOut, SeriesOut
-from app.services.league import DomainError, LeagueService
+from app.services.league import DomainError, LeagueService, write_transaction
+from app.services.newsroom import archive_workflow_report
 from app.services.seasons import RulesService, SeasonService
 from app.services.analytics import indexed_statistics
-from app.simulation.game import ENGINE_VERSION, PlayedGame, RatedPlayer, TeamLineup, simulate_game
+from app.simulation.game import SUPPORTED_ENGINE_VERSIONS, PlayedGame, RatedPlayer, TeamLineup, simulate_game
 from app.simulation.policy import RulesProposal
 from app.simulation.standings import aggregate_players, standings, validate_season
 
@@ -66,7 +69,20 @@ def operations(league_id: int, db: DB):
 
 @router.post("/leagues/{league_id}/run/{action}", response_model=OperationOut)
 def run_phase(league_id: int, action: Literal["regular", "playoffs"], data: RunPhase, request: Request):
-    return SeasonService(request.app.state.session_factory, request.app.state.settings.data_dir).run(league_id, action, data)
+    result = SeasonService(request.app.state.session_factory, request.app.state.settings.data_dir).run(league_id, action, data)
+    if result.status == "complete":
+        publish_phase_recap(request, league_id, result.season, action)
+    return result
+
+
+def publish_phase_recap(request: Request, league_id: int, season: int, phase: str) -> None:
+    """Publish after a manual phase has committed its results."""
+    try:
+        with request.app.state.session_factory() as session, write_transaction(session):
+            archive_workflow_report(session, SimpleNamespace(league_id=league_id, season=season, kind=phase))
+        request.app.state.workflow_runner.submit_phase_recap(league_id, season, phase, getattr(request.app.state, "ai_provider", None))
+    except Exception as error:
+        logging.getLogger(__name__).error("Could not publish %s recap for season %s (%s)", phase, season, type(error).__name__)
 
 
 def get_season(db, league_id, number):
@@ -130,11 +146,11 @@ def replay_game(game_id: int, db: DB):
     def lineup(value):
         return TeamLineup(value["id"], {slot: RatedPlayer(**player) for slot, player in value["starters"].items()}, tuple(RatedPlayer(**player) for player in value["bench"]))
     season = db.get(LeagueSeason, game.season_id)
-    if season.engine_version != ENGINE_VERSION:
+    if season.engine_version not in SUPPORTED_ENGINE_VERSIONS:
         raise DomainError("Use the recorded engine version to replay this historical game")
     rules = db.get(LeagueRulesVersion, season.rules_id)
     inputs = game.payload["inputs"]
-    result = simulate_game(lineup(inputs["home"]), lineup(inputs["away"]), game.random_seed, RulesProposal.from_payload(rules.proposal), game.competition == "playoffs")
+    result = simulate_game(lineup(inputs["home"]), lineup(inputs["away"]), game.random_seed, RulesProposal.from_payload(rules.proposal), game.competition == "playoffs", engine_version=season.engine_version)
     return {"matches": result == PlayedGame.from_payload(game.payload), "engine_version": season.engine_version}
 
 

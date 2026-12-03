@@ -6,7 +6,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.exports.workbook import export_league
-from app.models import CommissionerActivity, Franchise, GeneralManager, GeneralManagerTenure, League, Player, PlayerAttributes, PlayerGameStatistics, RosterMembership, SeasonAward
+from app.models import CommissionerActivity, Franchise, GeneralManager, GeneralManagerTenure, League, Player, PlayerAttributes, PlayerGameStatistics, RosterMembership, SeasonAward, WorkflowJob
 from app.repositories.directory import DirectoryRepository
 from app.schemas import FranchiseCreate, FranchiseOut, FranchisePatch, GMCreate, GMOut, LeagueCreate, LeagueOut, PlayerCreate, PlayerOut, PlayerPatch, Position, RosterOut, ValidationReport
 from app.services.league import LeagueService
@@ -37,6 +37,7 @@ def health(db: DB):
     db.execute(select(CommissionerActivity.id).limit(1))
     db.execute(select(PlayerGameStatistics.id).limit(1))
     db.execute(select(SeasonAward.id).limit(1))
+    db.execute(select(WorkflowJob.id).limit(1))
     db.execute(select(Player.morale, PlayerAttributes.consistency).select_from(Player).join(PlayerAttributes).limit(1))
     return {"status": "ok", "database": "connected", "version": "0.1.0"}
 
@@ -205,3 +206,9 @@ def gm(entity_id: int, db: DB):
 def gm_tenures(entity_id: int, db: DB, offset: Offset = 0, limit: Limit = 50):
     LeagueService(db).require(GeneralManager, entity_id)
     return DirectoryRepository(db).gm_tenures(gm_id=entity_id, offset=offset, limit=limit)
+
+
+@router.get("/general-managers/{entity_id}/activity", response_model=list[ActivityOut])
+def gm_activity(entity_id: int, db: DB, offset: Offset = 0, limit: Limit = 50):
+    LeagueService(db).require(GeneralManager, entity_id)
+    return db.scalars(select(CommissionerActivity).where(CommissionerActivity.gm_id == entity_id).order_by(CommissionerActivity.id.desc()).offset(offset).limit(limit)).all()

@@ -255,6 +255,7 @@ class GMTenureOut(Schema):
     franchise_id: int
     started_season: int
     ended_season: int | None
+    contracted_through_season: int | None = None
     started_at: datetime
     ended_at: datetime | None
     end_reason: Literal["dismissed", "replaced"] | None

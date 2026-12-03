@@ -8,12 +8,10 @@ from openpyxl.utils import get_column_letter
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.models import CommissionerActivity, DraftSelection, Franchise, GeneralManager, GeneralManagerTenure, League, LeagueRulesVersion, LeagueSeason, Player, PlayerInjury, PlayoffSeries, RosterMembership, SeasonAward, SeasonGame, SimulationCheckpoint, TradeNegotiationRecord
+from app.models import CommissionerActivity, DraftSelection, Franchise, GeneralManager, GeneralManagerTenure, League, LeagueRulesVersion, LeagueSeason, LeagueStory, Player, PlayerInjury, PlayoffSeries, RosterMembership, SeasonAward, SeasonGame, SimulationCheckpoint, TradeNegotiationRecord, WorkflowJob
 from app.services.analytics import career_leaders, indexed_statistics
 from app.services.league import LeagueService
-from app.services.seasons import SeasonService
-from app.simulation.game import PlayedGame
-from app.simulation.standings import standings
+from app.services.game_summaries import event_game_summaries, summary_standings
 from app.simulation.policy import SKATER_ATTRIBUTES, GOALIE_ATTRIBUTES
 
 
@@ -42,20 +40,16 @@ def export_league(session: Session, league_id: int) -> BytesIO:
     seasons = session.scalars(select(LeagueSeason).where(LeagueSeason.league_id == league_id).order_by(LeagueSeason.season)).all()
     season_ids = [season.id for season in seasons]
     season_numbers = {season.id: season.season for season in seasons}
+    summaries = event_game_summaries(session, league_id)
     team_rows, skater_rows, goalie_rows = [], [], []
     statistic_keys = ("games", "goals", "assists", "points", "shots", "penalty_minutes", "saves", "goals_allowed", "shots_against", "wins", "save_percentage")
     for season in seasons:
-        team_rows.extend([[season.season, row["franchise_id"], *[row[key] for key in ("games", "wins", "losses", "overtime_losses", "points", "goals_for", "goals_against", "goal_difference")]] for row in standings(SeasonService.season_team_ids(session, season.id), SeasonService.completed_games(session, season.id))])
+        team_rows.extend([[season.season, row["franchise_id"], *[row[key] for key in ("games", "wins", "losses", "overtime_losses", "points", "goals_for", "goals_against", "goal_difference")]] for row in summary_standings(summaries, season.id)])
         for competition in ("regular", "playoffs"):
             for row in indexed_statistics(session, league_id, competition, season.id):
                 target = goalie_rows if row["shots_against"] else skater_rows
                 target.append([season.season, competition, row["player_id"], *[row[key] for key in statistic_keys]])
-    game_rows = []
-    statement = select(SeasonGame).where(SeasonGame.season_id.in_(season_ids)).order_by(SeasonGame.season_id, SeasonGame.competition, SeasonGame.game_number).execution_options(yield_per=25)
-    for game in session.scalars(statement):
-        played = PlayedGame.from_payload(game.payload) if game.payload else None
-        home_score, away_score = played.score() if played else (None, None)
-        game_rows.append([game.id, season_numbers[game.season_id], game.competition, game.game_number, game.home_franchise_id, home_score, away_score, game.away_franchise_id, played.decision if played else "Scheduled", game.random_seed])
+    game_rows = [[game["id"], game["season"], game["competition"], game["game_number"], game["home_id"], game["home_score"], game["away_score"], game["away_id"], game["decision"], game["random_seed"]] for game in summaries]
     memberships = session.scalars(select(RosterMembership).where(RosterMembership.franchise_id.in_(team_ids)).order_by(RosterMembership.id)).all()
     tenures = session.scalars(select(GeneralManagerTenure).where(GeneralManagerTenure.franchise_id.in_(team_ids)).order_by(GeneralManagerTenure.id)).all()
     picks = session.scalars(select(DraftSelection).where(DraftSelection.league_id == league_id).order_by(DraftSelection.season, DraftSelection.selection_number)).all()
@@ -66,6 +60,8 @@ def export_league(session: Session, league_id: int) -> BytesIO:
     rules = session.scalars(select(LeagueRulesVersion).where(LeagueRulesVersion.league_id == league_id).order_by(LeagueRulesVersion.version)).all()
     activity = session.scalars(select(CommissionerActivity).where(CommissionerActivity.league_id == league_id).order_by(CommissionerActivity.id)).all()
     trades = session.scalars(select(TradeNegotiationRecord).where(TradeNegotiationRecord.league_id == league_id).order_by(TradeNegotiationRecord.id)).all()
+    jobs = session.scalars(select(WorkflowJob).where(WorkflowJob.league_id == league_id).order_by(WorkflowJob.id)).all()
+    stories = session.scalars(select(LeagueStory).where(LeagueStory.league_id == league_id).order_by(LeagueStory.id)).all()
     directories.extend([
         ("Player Attributes", ["Player ID", "Season", "OVR", "POT", "Morale", "Consistency", "Injury proneness", *SKATER_ATTRIBUTES], [[p.id, a.season, a.overall_rating, a.potential_rating, a.morale, a.consistency, a.injury_proneness, *[getattr(a, key) for key in SKATER_ATTRIBUTES]] for p in players for a in sorted(p.attributes, key=lambda row: row.season)]),
         ("Goalie Attributes", ["Player ID", "Season", *GOALIE_ATTRIBUTES], [[p.id, a.season, *[getattr(a, key) for key in GOALIE_ATTRIBUTES]] for p in players for a in sorted(p.goalie_attributes, key=lambda row: row.season)]),
@@ -85,6 +81,8 @@ def export_league(session: Session, league_id: int) -> BytesIO:
         ("Rules Versions", ["Version", "Status", "Fingerprint", "Proposal", "Calibration"], [[r.version, r.status, r.fingerprint, json.dumps(r.proposal, ensure_ascii=False), json.dumps(r.calibration_report, ensure_ascii=False)] for r in rules]),
         ("Commissioner Activity", ["ID", "Season", "Event", "Summary", "Created"], [[a.id, a.season, a.event_type, a.summary, a.created_at.isoformat()] for a in activity]),
         ("Trade History", ["ID", "Season", "Offering ID", "Receiving ID", "Offered player IDs", "Requested player IDs", "Parent proposal", "Status", "Public reasoning"], [[t.id, t.season, t.offering_franchise_id, t.receiving_franchise_id, ", ".join(map(str, t.offered_player_ids)), ", ".join(map(str, t.requested_player_ids)), t.parent_id, t.status, t.public_reasoning] for t in trades]),
+        ("Workflow Jobs", ["ID", "Season", "Kind", "Status", "Completed stages", "Cancellation requested", "Created", "Updated"], [[job.id, job.season, job.kind, job.status, job.stage_index, job.cancel_requested, job.created_at.isoformat(), job.updated_at.isoformat()] for job in jobs]),
+        ("News Archive", ["ID", "Season", "Source receipt ID", "Title", "Body", "Created"], [[story.id, story.season, story.usage_id, story.title, story.body, story.created_at.isoformat()] for story in stories]),
     ])
     for title, headers, rows in directories:
         sheet = workbook.create_sheet(title)

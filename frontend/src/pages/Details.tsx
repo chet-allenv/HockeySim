@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api, assetUrl } from '../api/client'
@@ -9,23 +9,60 @@ import { ActivityFeed } from '../features/ActivityFeed'
 import { PortraitEditor } from '../features/PortraitEditor'
 import { PlayerCareer } from '../features/PlayerCareer'
 import { FranchiseStatistics } from '../features/FranchiseStatistics'
+import type { Franchise } from '../types'
+
+function FranchiseIdentityBrief({team}: {team: Franchise}) {
+  const cache = useQueryClient()
+  const [editing, setEditing] = useState(false)
+  const [brief, setBrief] = useState(team.description)
+  const save = useMutation({
+    mutationFn: () => api.patchFranchise(team.id, {description: brief.trim()}),
+    onSuccess: async () => {
+      await cache.invalidateQueries({queryKey: ['franchise', String(team.id)]})
+      await cache.invalidateQueries({queryKey: ['franchises']})
+      setEditing(false)
+    },
+  })
+  return <Panel title="Roster identity brief" label="TEAM CREATION GUIDANCE">
+    <div className="management-body">
+      <p className="muted">Tell AI which characters and versions belong on this team, its theme or tone, and what to exclude. This brief is used for future roster and draft proposals. Existing proposals keep their original choices until you regenerate them.</p>
+      {editing ? <form onSubmit={event => {event.preventDefault(); save.mutate()}}>
+        <label>Eligible source, roster angle, and exclusions<textarea required maxLength={3000} value={brief} onChange={event => setBrief(event.target.value)} placeholder="For example: Mainline Harry Potter books and films only; favor Hogwarts students and staff with a Quidditch connection; exclude Fantastic Beasts characters."/></label>
+        <div className="management-actions"><button className="button primary" disabled={save.isPending || !brief.trim()}>{save.isPending ? 'Saving brief…' : 'Save roster brief'}</button><button type="button" className="button subtle" disabled={save.isPending} onClick={() => {setBrief(team.description); setEditing(false)}}>Cancel</button></div>
+      </form> : <><p>{team.description || 'No roster identity brief has been added. AI currently has only the franchise name and broad character universe to guide its choices.'}</p><button className="button subtle" onClick={() => setEditing(true)}>{team.description ? 'Edit roster brief' : 'Add roster brief'}</button></>}
+      {save.error && <p role="alert" className="form-error">{save.error.message}</p>}
+    </div>
+  </Panel>
+}
 
 export function FranchiseDetails() {
   const {id = ''} = useParams()
   const [editing, setEditing] = useState(false)
+  const [rosterSearch, setRosterSearch] = useState('')
+  const [rosterPosition, setRosterPosition] = useState('')
   const team = useQuery({queryKey: ['franchise', id], queryFn: () => api.franchise(id)})
   const roster = useQuery({queryKey: ['roster', id], queryFn: () => api.roster(id)})
   const players = useQuery({queryKey: ['players'], queryFn: api.players})
   const leagues = useQuery({queryKey: ['leagues'], queryFn: api.leagues})
   const t = team.data
+  const rosterRows = [...(roster.data ?? [])]
+    .sort((a, b) => b.season - a.season || b.id - a.id)
+    .filter((member, index, rows) => rows.findIndex(candidate => candidate.player_id === member.player_id) === index)
+    .sort((a, b) => a.id - b.id)
+  const visibleRosterRows = rosterRows.filter(member => {
+    const player = players.data?.find(item => item.id === member.player_id)
+    return `${player?.name ?? ''} ${player?.character_universe ?? ''}`.toLowerCase().includes(rosterSearch.toLowerCase())
+      && (!rosterPosition || member.assigned_position === rosterPosition)
+  }).slice(0, 10)
   const canEdit = !!t?.active
   const canFound = canEdit && leagues.data?.find(l => l.id === t?.league_id)?.current_phase === 'setup'
   return <State loading={team.isPending || roster.isPending || players.isPending || leagues.isPending} error={team.error || roster.error || players.error || leagues.error}>{t && <>
     <Link className="back-link" to="/franchises">← Franchise directory</Link><PageHeader label={`${t.conference ?? 'Conference pending'} / ${t.abbreviation}`} title={t.name}>{t.character_universe} · Founded in season {t.founding_season}</PageHeader>
     <div className="identity-banner" style={{borderLeftColor: t.primary_color}}><span className="team-monogram large" style={{background: t.primary_color, color: t.secondary_color}}>{t.logo_path ? <img src={assetUrl(t.logo_path)} alt={`${t.name} logo`}/> : t.abbreviation}</span><div><h2>{t.character_universe}</h2><p>{t.description || 'No franchise description has been added.'}</p><div className="color-chips"><span style={{background: t.primary_color}}/>{t.primary_color}<span style={{background: t.secondary_color}}/>{t.secondary_color}</div></div><div className="identity-gm"><span className="eyebrow">GENERAL MANAGER</span><h3>{t.general_manager_name ?? 'Awaiting appointment'}</h3></div></div>
-    <Panel title={`Active roster · ${t.roster_count}/9`} label="TEAM PERSONNEL">{roster.data?.length ? <div className="lineup">{roster.data.map(member => {const p = players.data?.find(p => p.id === member.player_id); return <Link key={member.id} to={`/players/${member.player_id}`} className="lineup-row"><span className="position">{member.assigned_position}</span><Portrait src={p?.portrait_path} name={p?.name ?? 'Player'}/><strong>{p?.name ?? `Player ${member.player_id}`}</strong><span>{p?.archetype}</span><span className="rating">{p?.overall_rating}</span></Link>})}</div> : <Empty title="Build a starting six.">Assign a C, LW, RW, LD, RD, and G when creating your founding players. Three bench places complete the roster.</Empty>}</Panel>
+    <FranchiseIdentityBrief team={t}/>
+    <Panel title={`Active roster · ${rosterRows.length}/9`} label="TEAM PERSONNEL">{rosterRows.length ? <><div className="roster-browser-controls"><label>Find player<input aria-label="Filter team roster by player" value={rosterSearch} onChange={event => setRosterSearch(event.target.value)} placeholder="Search roster"/></label><label>Position<select aria-label="Filter team roster by position" value={rosterPosition} onChange={event => setRosterPosition(event.target.value)}><option value="">All positions</option>{['C', 'LW', 'RW', 'LD', 'RD', 'G', 'B1', 'B2', 'B3'].map(position => <option key={position}>{position}</option>)}</select></label></div>{visibleRosterRows.length ? <div className="lineup">{visibleRosterRows.map(member => {const p = players.data?.find(p => p.id === member.player_id); return <Link key={member.player_id} to={`/players/${member.player_id}`} className="lineup-row"><span className="position">{member.assigned_position}</span><Portrait src={p?.portrait_path} name={p?.name ?? 'Player'}/><strong>{p?.name ?? `Player ${member.player_id}`}</strong><span>{p?.archetype}</span><span className="rating">{p?.overall_rating}</span></Link>})}</div> : <p className="muted">No roster players match these filters.</p>}</> : <Empty title="Build a starting six.">Assign a C, LW, RW, LD, RD, and G when creating your founding players. Three bench places complete the roster.</Empty>}</Panel>
     {canEdit && <Panel title="Manage lineup" label="COMMISSIONER TOOLS">
-      {editing ? <LineupEditor key={t.id} team={t} roster={roster.data ?? []} players={players.data ?? []} close={() => setEditing(false)}/> : <><div className="panel-bottom"><button className="button subtle" disabled={!roster.data?.length} onClick={() => setEditing(true)}>Edit lineup</button></div>{canFound && <FoundingAssignment team={t} players={players.data ?? []}/>}</>}
+      {editing ? <LineupEditor key={t.id} team={t} roster={rosterRows} players={players.data ?? []} close={() => setEditing(false)}/> : <><div className="panel-bottom"><button className="button subtle" disabled={!rosterRows.length} onClick={() => setEditing(true)}>Edit lineup</button></div>{canFound && <FoundingAssignment team={t} players={players.data ?? []}/>}</>}
     </Panel>}
     <MembershipHistory kind="franchises" id={id} players={players.data}/>
     <GMManagement key={t.id} team={t} canEdit={canEdit} canLeaveVacancy={['setup', 'offseason'].includes(leagues.data?.find(l => l.id === t.league_id)?.current_phase ?? '')}/>

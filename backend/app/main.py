@@ -1,4 +1,6 @@
 import logging
+import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -9,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy import inspect, or_, select, and_
 from starlette.exceptions import HTTPException
 
 from app.api.routes import router
@@ -18,9 +21,12 @@ from app.api.trades import router as trades_router
 from app.api.ai import router as ai_router
 from app.api.history import router as history_router
 from app.api.portraits import router as portraits_router
+from app.api.jobs import router as jobs_router
 from app.core.config import Settings
 from app.db.session import make_engine
 from app.services.league import DomainError
+from app.services.workflows import LocalWorkflowRunner, WorkflowService
+from app.models import WorkflowJob
 
 
 class FrontendFiles(StaticFiles):
@@ -41,10 +47,35 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     portraits = settings.data_dir / "portraits"
     portraits.mkdir(exist_ok=True)
-    application = FastAPI(title="Crossover Hockey League 2.0", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(application):
+        application.state.workflow_runner.service.recover_interrupted()
+        from app.services.broadcast import recover_recaps
+        recover_recaps(application.state.session_factory)
+        yield
+        application.state.workflow_runner.close()
+
+    application = FastAPI(title="Crossover Hockey League 2.0", version="0.1.0", lifespan=lifespan)
     application.state.settings = settings
     application.state.engine = make_engine(database_url or settings.database_url)
     application.state.session_factory = sessionmaker(application.state.engine, expire_on_commit=False)
+    application.state.workflow_runner = LocalWorkflowRunner(WorkflowService(application.state.session_factory, settings))
+    mutation_lock = asyncio.Lock()
+
+    @application.middleware("http")
+    async def serialize_commissioner_mutations(request: Request, call_next):
+        if request.method not in ("POST", "PUT", "PATCH", "DELETE") or not request.url.path.startswith("/api/"):
+            return await call_next(request)
+        # Keep the guard and HTTP mutation together. Worker stages call domain
+        # services directly and never need this HTTP lock during network work.
+        async with mutation_lock:
+            if "/jobs" not in request.url.path and not request.url.path.endswith("/offseason/automate"):
+                with application.state.session_factory() as session:
+                    if inspect(session.get_bind()).has_table("workflow_jobs"):
+                        active = session.scalar(select(WorkflowJob.id).where(or_(WorkflowJob.status.in_(["queued", "running"]), and_(WorkflowJob.stage_index >= 7, WorkflowJob.status == "blocked"))).limit(1))
+                        if active:
+                            return JSONResponse(status_code=409, content={"error": {"code": "workflow_active", "message": f"Workflow job {active} owns league changes. Wait, cancel at a safe boundary, or resume its final checkpoint before using commissioner controls."}})
+            return await call_next(request)
     application.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"], allow_headers=["Content-Type"])
     application.mount("/portraits", StaticFiles(directory=portraits), name="portraits")
     application.include_router(router)
@@ -54,6 +85,7 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
     application.include_router(ai_router)
     application.include_router(history_router)
     application.include_router(portraits_router)
+    application.include_router(jobs_router)
 
     @application.exception_handler(DomainError)
     async def domain_error(_request: Request, error: DomainError):

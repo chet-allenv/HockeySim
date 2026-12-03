@@ -1,0 +1,18 @@
+.newsroom-page .headline-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; padding: 20px; }
+.newsroom-page .broadcast-story { padding: clamp(14px, 2vw, 24px); }
+.newsroom-page .broadcast-story.featured { grid-column: 1 / -1; }
+.newsroom-page .broadcast-story h3 { font-size: clamp(1.3rem, 2.6vw, 2rem); line-height: 1.15; }
+.newsroom-page .broadcast-story > p, .recap-reader p, .recap-reader li { font-size: 1rem; line-height: 1.65; white-space: pre-wrap; }
+.recap-reader { margin-top: 16px; }
+.recap-reader summary { cursor: pointer; padding: 10px 0; font-weight: 700; }
+.recap-reader section, .recap-reader > p, .recap-reader > details { margin: 14px 0; }
+.recap-reader h4 { margin: 0 0 6px; font-size: 1.1rem; }
+.recap-opening { border-left: 3px solid var(--accent); padding-left: 14px; }
+.recap-controls { display: flex; flex-wrap: wrap; gap: 12px; padding: 14px 20px; }
+.recap-controls-body { padding: 0 20px 20px; }
+.recap-controls input { max-width: 120px; }
+.recap-followed-team { display: flex; align-items: center; gap: 10px; width: fit-content; margin: 12px 20px; font-weight: 700; }
+@media (max-width: 650px) {
+  .newsroom-page .headline-grid { grid-template-columns: 1fr; padding: 12px; }
+  .recap-controls, .recap-controls-body { padding-inline: 12px; }
+}

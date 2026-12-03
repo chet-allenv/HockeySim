@@ -16,7 +16,7 @@ export interface Membership { id: number; player_id: number; franchise_id: numbe
 export interface AssignmentInput { expected_membership_id: number | null; franchise_id: number | null; assigned_position: Slot | null }
 export interface AssignmentResult { membership: Membership | null; changed: boolean }
 export interface LineupEntry { player_id: number; membership_id: number; assigned_position: Slot }
-export interface GMTenure { id: number; gm_id: number; franchise_id: number; started_season: number; ended_season: number | null; started_at: string; ended_at: string | null; end_reason: 'dismissed' | 'replaced' | null; record_source: 'commissioner' | 'migration_snapshot' }
+export interface GMTenure { id: number; gm_id: number; franchise_id: number; started_season: number; ended_season: number | null; contracted_through_season?: number | null; started_at: string; ended_at: string | null; end_reason: 'dismissed' | 'replaced' | null; record_source: 'commissioner' | 'migration_snapshot' }
 export interface GMAppointmentInput { gm_id: number | null; expected_tenure_id: number | null }
 export interface GMAppointmentResult { tenure: GMTenure | null; changed: boolean }
 export interface Activity { id: number; league_id: number | null; franchise_id: number | null; player_id: number | null; gm_id: number | null; season: number | null; event_type: string; summary: string; created_at: string }

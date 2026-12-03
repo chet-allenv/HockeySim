@@ -88,10 +88,17 @@ def test_full_regular_playoff_offseason_draft_transition_and_restore(client):
         pick = ok(client.post(f"{prefix}/draft/select", json={"prospect_id": prospect["id"], "expected_selection_number": number, "assigned_position": "B1"}))
         assert pick["season"] == 2 and pick["selection_number"] == number
     assert len(ok(client.get(f"{prefix}/free-agents"))) == 16
+    # Executive management may run before advancement, but experience is
+    # credited only once from the actual played-game/tenure history at advance.
+    from app.services.gm_careers import GMCareerService
+    with client.app.state.session_factory() as session:
+        GMCareerService(session).run(league["id"])
+    assert all(gm["executive_experience"] == 0 for gm in ok(client.get("/api/v1/general-managers")))
     request = {"expected_season": 1, "request_key": str(uuid4()), "seed": 91}
     advanced = ok(client.post(f"{prefix}/offseason/advance", json=request))
     assert advanced["result"]["next_season"] == 2
     assert ok(client.post(f"{prefix}/offseason/advance", json=request))["id"] == advanced["id"]
+    assert all(gm["executive_experience"] == 1 for gm in ok(client.get("/api/v1/general-managers")))
     assert ok(client.get(prefix))["current_season"] == 2
     with client.app.state.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(Player)) == 160

@@ -270,19 +270,7 @@ class OffseasonService:
             if operation.result.get("stage") == "rules_review":
                 raise DomainError("Review next-season rules before automating the draft")
             next_season = league.current_season + 1
-            for team in teams:
-                active_gm = self.session.scalar(select(GeneralManager).where(GeneralManager.current_franchise_id == team.id, GeneralManager.job_status == "active"))
-                if active_gm:
-                    continue
-                candidates = list(self.session.scalars(select(GeneralManager).where(GeneralManager.job_status == "unassigned", GeneralManager.current_franchise_id.is_(None), GeneralManager.character_universe == team.character_universe).order_by(GeneralManager.id)))
-                candidates = [candidate for candidate in candidates if not self.session.scalar(select(Player.id).where(Player.identity_key == candidate.identity_key, Player.career_status == "active"))]
-                if not candidates:
-                    raise DomainError(f"{team.name} has no eligible unassigned GM; appoint one before automating the offseason")
-                candidate = max(candidates, key=lambda item: (item.attributes.leadership, item.executive_experience, -item.id))
-                candidate.current_franchise_id = team.id
-                candidate.job_status = "active"
-                self.session.add(GeneralManagerTenure(gm_id=candidate.id, franchise_id=team.id, started_season=next_season))
-                record_activity(self.session, "gm_appointed", f"{candidate.character_name} was appointed to fill {team.name}'s GM vacancy during automated offseason management.", league=league, franchise_id=team.id, gm_id=candidate.id)
+            self._ensure_active_gms(league, teams, next_season)
             reviews = list(self.session.scalars(select(DevelopmentReview).where(DevelopmentReview.season_id == SeasonService.season(self.session, league.id, league.current_season).id)))
             for review in reviews:
                 if review.status != "approved":
@@ -330,66 +318,176 @@ class OffseasonService:
                     record_activity(self.session, "prospect_auto_approved", f"{candidate.name} entered {team.name}'s eligible draft class from AI usage {usage.id}; the GM will choose among candidates.", league=league, franchise_id=team.id)
                 prospect_by_team[team.id] = team_prospects
 
-            # GMs release planned retirees first, then the lowest-valued bench
-            # player only when their current nine-player roster needs a draft slot.
-            for team in teams:
-                roster = self.leagues.repo.roster(team.id)
-                if len(roster) < 9:
-                    continue
-                agent = gm_agent(self.session, team.id)
-                decision = agent.choose_roster(agent.evaluate_team(team.id))
-                bench_ids = [player_id for player_id, slot in decision.assignments if slot.startswith("B")]
-                if not bench_ids:
-                    raise DomainError(f"{team.name} has no bench player to release for its required annual draft pick")
-                outgoing = min(bench_ids, key=lambda player_id: (agent.value_player(player_id).internal_value, player_id))
-                member = next(item for item in roster if item.player_id == outgoing)
-                member.end_date = date.today()
-                member.roster_status = "inactive"
-                player = self.leagues.require(Player, outgoing)
-                record_activity(self.session, "roster_released", f"{player.name} was released by {team.name} into established-player free agency to open its annual draft roster place.", league=league, franchise_id=team.id, player_id=player.id)
-
-            order = self.draft_order(league)
-            if len(order) != 16:
-                raise DomainError("The engine could not derive a complete draft order from recorded standings")
-            for number, team_id in enumerate(order, start=1):
-                existing = self.session.scalar(select(DraftSelection).where(DraftSelection.league_id == league.id, DraftSelection.season == next_season, DraftSelection.franchise_id == team_id))
-                if existing:
-                    continue
-                candidates = prospect_by_team[team_id]
-                agent = gm_agent(self.session, team_id)
-                for prospect in candidates:
-                    profile = prospect.profile
-                    agent.players[-prospect.id] = ScoutedPlayer(
-                        -prospect.id, profile["primary_position"], tuple(profile["secondary_positions"]),
-                        profile["overall_rating"], profile["potential_rating"], profile["league_experience"], profile["character_universe"],
-                    )
-                decision = agent.choose_draft(tuple(-prospect.id for prospect in candidates))
-                selected = next(prospect for prospect in candidates if prospect.id == -decision.prospect_id)
-                profile = PlayerCreate(**selected.profile)
-                player = Player(**profile.model_dump(exclude={"attributes", "goalie_attributes", "franchise_id", "assigned_position"}), identity_key=selected.identity_key)
-                self.session.add(player)
-                self.session.flush()
-                player.attributes.append(PlayerAttributes(**profile.attributes.model_dump(), overall_rating=profile.overall_rating, potential_rating=profile.potential_rating, morale=profile.morale, consistency=profile.consistency, injury_proneness=profile.injury_proneness))
-                if profile.goalie_attributes:
-                    player.goalie_attributes.append(GoalieAttributes(**profile.goalie_attributes.model_dump()))
-                roster = self.leagues.repo.roster(team_id)
-                missing = [position for position in ("C", "LW", "RW", "LD", "RD", "G") if not any(item.assigned_position == position for item in roster)]
-                eligible = [position for position in missing if position in (profile.primary_position, *profile.secondary_positions)]
-                open_bench = next((slot for slot in ("B1", "B2", "B3") if slot not in {item.assigned_position for item in roster}), None)
-                slot = eligible[0] if eligible else open_bench
-                if not slot:
-                    raise DomainError(f"{team_map[team_id].name} needs a commissioner roster override to make its draft pick")
-                self.leagues.validate_roster_position(player, slot, next_season)
-                membership = RosterMembership(player_id=player.id, franchise_id=team_id, season=next_season, assigned_position=slot)
-                self.session.add(membership)
-                self.session.flush()
-                selection = DraftSelection(league_id=league.id, season=next_season, selection_number=number, franchise_id=team_id, prospect_id=selected.id, player_id=player.id, ratings_at_selection=selected.profile)
-                self.session.add(selection)
-                selected.status = "selected"
-                record_activity(self.session, "draft_selected", f"{team_map[team_id].name}'s GM selected {profile.name} at pick {number}. {decision.rationale}", league=league, franchise_id=team_id, player_id=player.id, gm_id=agent.gm_id)
-            summary = {"draft_usage_id": usage.id, "draft_prospects": 48, "draft_selections": 16, "development_decisions": len(reviews)}
+            recovery_signings = self._draft_approved_players(league, teams, prospect_by_team)
+            summary = {"draft_usage_id": usage.id, "draft_prospects": 48, "draft_selections": 16, "development_decisions": len(reviews), "draft_recovery_signings": recovery_signings}
             operation.result = operation.result | {"automated_draft_complete": True, "automation_summary": summary, "automation_stage": "draft_complete"}
             record_activity(self.session, "offseason_draft_automated", f"Automated offseason generated 48 eligible prospects and had each GM make its pick (AI usage {usage.id}).", league=league)
+        return summary
+
+    def _ensure_active_gms(self, league: League, teams: list[Franchise], next_season: int) -> None:
+        for team in teams:
+            active_gm = self.session.scalar(select(GeneralManager).where(GeneralManager.current_franchise_id == team.id, GeneralManager.job_status == "active"))
+            if active_gm:
+                continue
+            candidates = list(self.session.scalars(select(GeneralManager).where(GeneralManager.job_status == "unassigned", GeneralManager.current_franchise_id.is_(None), GeneralManager.character_universe == team.character_universe).order_by(GeneralManager.id)))
+            candidates = [candidate for candidate in candidates if not self.session.scalar(select(Player.id).where(Player.identity_key == candidate.identity_key, Player.career_status == "active"))]
+            if not candidates:
+                raise DomainError(f"{team.name} has no eligible unassigned GM; appoint one before automating the offseason")
+            candidate = max(candidates, key=lambda item: (item.attributes.leadership, item.executive_experience, -item.id))
+            candidate.current_franchise_id = team.id
+            candidate.job_status = "active"
+            self.session.add(GeneralManagerTenure(gm_id=candidate.id, franchise_id=team.id, started_season=next_season))
+            record_activity(self.session, "gm_appointed", f"{candidate.character_name} was appointed to fill {team.name}'s GM vacancy during automated offseason management.", league=league, franchise_id=team.id, gm_id=candidate.id)
+
+    def _draft_approved_players(self, league: League, teams: list[Franchise], prospect_by_team: dict[int, list[DraftProspect]]) -> int:
+        """Plan the incoming player, cut and complete legal lineup before writing.
+
+        Called inside the enclosing draft transaction. Existing selections are
+        immutable, including commissioner picks made before automation.
+        """
+        from app.agents.deterministic import DeterministicGMAgent, ScoutedPlayer
+        from app.agents.interfaces import RosterDecision
+        from app.services.trades import gm_agent
+
+        order = self.draft_order(league)
+        if len(order) != 16 or set(order) != {team.id for team in teams}:
+            raise DomainError("The engine could not derive a complete draft order from recorded standings")
+        next_season = league.current_season + 1
+        history_ids = select(RosterMembership.player_id).join(Franchise).where(Franchise.league_id == league.id)
+        current_ids = select(RosterMembership.player_id).where(RosterMembership.end_date.is_(None))
+        retiring_ids = {review.player_id for review in self.session.scalars(select(DevelopmentReview).join(LeagueSeason).where(LeagueSeason.league_id == league.id, LeagueSeason.season == league.current_season)) if review.proposal.get('retire')}
+        available_free = set(self.session.scalars(select(Player.id).where(Player.id.in_(history_ids), Player.id.not_in(current_ids), Player.career_status == 'active', Player.id.not_in(retiring_ids))))
+        goalie_eligible = set(self.session.scalars(select(GoalieAttributes.player_id).where(GoalieAttributes.season.in_((league.current_season, next_season)))))
+        recovery_signings = 0
+
+        def complete_roster(agent, projected):
+            """Find a matching with a hard budget for established free agents."""
+            ordered = sorted(projected, key=lambda player_id: (-agent.value_player(player_id).internal_value, player_id))
+            free = sorted(available_free, key=lambda player_id: (-agent.value_player(player_id).internal_value, player_id))
+            candidates = {position: [player_id for player_id in (*ordered, *free) if position in (agent.players[player_id].position, *agent.players[player_id].secondary_positions) and (position != 'G' or player_id in goalie_eligible)] for position in ('C', 'LW', 'RW', 'LD', 'RD', 'G')}
+            slots = sorted(candidates, key=lambda slot: (len(candidates[slot]), slot))
+            budget = 9 - len(projected)
+
+            def choose(index, assigned, used, additions):
+                if index == len(slots):
+                    return assigned.copy()
+                slot = slots[index]
+                for player_id in candidates[slot]:
+                    added = int(player_id in available_free)
+                    if player_id in used or additions + added > budget:
+                        continue
+                    assigned[slot] = player_id
+                    result = choose(index + 1, assigned, used | {player_id}, additions + added)
+                    if result is not None:
+                        return result
+                assigned.pop(slot, None)
+                return None
+
+            matched = choose(0, {}, set(), 0)
+            if matched is None:
+                return None, ()
+            additions = tuple(sorted(set(matched.values()) & available_free))
+            complete = ordered + [player_id for player_id in additions if player_id not in ordered]
+            assignments = [(player_id, slot) for slot, player_id in matched.items()]
+            assignments += [(player_id, f'B{index}') for index, player_id in enumerate((item for item in complete if item not in matched.values()), 1)]
+            return RosterDecision(tuple(assignments), 'Complete roster planned with eligible established free-agent depth.'), additions
+
+        for number, team_id in enumerate(order, start=1):
+            if self.session.scalar(select(DraftSelection).where(DraftSelection.league_id == league.id, DraftSelection.season == next_season, DraftSelection.franchise_id == team_id)):
+                continue
+            agent = gm_agent(self.session, team_id)
+            roster = self.leagues.repo.roster(team_id)
+            if len(roster) > 9:
+                raise DomainError("Resolve the roster capacity violation before the annual draft")
+            plans = []
+            for prospect in prospect_by_team.get(team_id, []):
+                profile = PlayerCreate(**prospect.profile)
+                team = self.leagues.require(Franchise, team_id)
+                if prospect.status != "approved" or prospect.eligible_franchise_id != team_id or profile.character_universe.casefold() != team.character_universe.casefold() or profile.league_experience != 0 or profile.career_status != "active":
+                    raise DomainError("The draft pool contains an ineligible prospect")
+                if identity(profile.name, profile.character_universe) != prospect.identity_key or " ".join(profile.name.casefold().split()) == "wayne gretzky":
+                    raise DomainError("A prospect has an invalid or restricted character identity")
+                if self.session.scalar(select(Player.id).where(Player.identity_key == prospect.identity_key)) or self.session.scalar(select(GeneralManager.id).where(GeneralManager.identity_key == prospect.identity_key, GeneralManager.job_status == "active")):
+                    raise DomainError("A draft character already has a player career or active GM role")
+                fake_id = -prospect.id
+                if profile.goalie_attributes:
+                    goalie_eligible.add(fake_id)
+                agent.players[fake_id] = ScoutedPlayer(fake_id, profile.primary_position, tuple(profile.secondary_positions), profile.overall_rating, profile.potential_rating, 0, profile.character_universe, profile.archetype, profile.consistency, profile.injury_proneness)
+                # At capacity, consider every cut with the incoming player in
+                # place. A versatile rookie may legally replace a starter.
+                cuts = agent.roster_ids if len(roster) == 9 else (None, *agent.roster_ids)
+                for outgoing in cuts:
+                    projected = tuple(player_id for player_id in agent.roster_ids if player_id != outgoing) + (fake_id,)
+                    projected_agent = DeterministicGMAgent(agent.gm_id, team_id, agent.universe, agent.philosophy, agent.public, agent.private, agent.players, projected, agent.ownership)
+                    decision, additions = complete_roster(projected_agent, projected)
+                    if decision is None:
+                        continue
+                    score = agent.value_player(fake_id).internal_value - (agent.value_player(outgoing).internal_value if outgoing else 0)
+                    plans.append((score, -prospect.id, -(outgoing or 0), prospect, profile, outgoing, decision, additions))
+            if not plans:
+                team = self.leagues.require(Franchise, team_id)
+                raise DomainError(f"{team.name} needs approved eligible prospects that permit a complete nine-player-or-smaller lineup; no player was released")
+            _, _, _, selected, profile, outgoing, decision, additions = max(plans, key=lambda plan: plan[:3])
+            player = Player(**profile.model_dump(exclude={"attributes", "goalie_attributes", "franchise_id", "assigned_position"}), identity_key=selected.identity_key)
+            self.session.add(player)
+            self.session.flush()
+            player.attributes.append(PlayerAttributes(**profile.attributes.model_dump(), overall_rating=profile.overall_rating, potential_rating=profile.potential_rating, morale=profile.morale, consistency=profile.consistency, injury_proneness=profile.injury_proneness))
+            if profile.goalie_attributes:
+                player.goalie_attributes.append(GoalieAttributes(**profile.goalie_attributes.model_dump()))
+            for member in roster:
+                member.end_date = date.today()
+                member.roster_status = "inactive"
+            self.session.flush()
+            for player_id, slot in decision.assignments:
+                actual_id = player.id if player_id == -selected.id else player_id
+                assigned = player if actual_id == player.id else self.leagues.require(Player, actual_id)
+                rating_season = next_season if any(attribute.season == next_season for attribute in assigned.attributes) else league.current_season
+                self.leagues.validate_roster_position(assigned, slot, rating_season)
+                self.session.add(RosterMembership(player_id=actual_id, franchise_id=team_id, season=rating_season, assigned_position=slot))
+            for signed_id in additions:
+                available_free.remove(signed_id)
+                recovery_signings += 1
+                signed = self.leagues.require(Player, signed_id)
+                record_activity(self.session, 'free_agent_signed', f'{signed.name} signed as established-player depth in the GM’s complete draft roster recovery plan.', league=league, franchise_id=team_id, player_id=signed_id, gm_id=agent.gm_id)
+            if outgoing:
+                available_free.add(outgoing)
+                released = self.leagues.require(Player, outgoing)
+                record_activity(self.session, "roster_released", f"{released.name} entered established-player free agency after the GM evaluated the incoming prospect and a complete legal roster.", league=league, franchise_id=team_id, player_id=outgoing)
+            self.session.add(DraftSelection(league_id=league.id, season=next_season, selection_number=number, franchise_id=team_id, prospect_id=selected.id, player_id=player.id, ratings_at_selection=selected.profile))
+            selected.status = "selected"
+            record_activity(self.session, "draft_selected", f"The GM selected {profile.name} at pick {number} after evaluating the complete roster transaction.", league=league, franchise_id=team_id, player_id=player.id, gm_id=agent.gm_id)
+            self.session.flush()
+        return recovery_signings
+
+    def automate_reviewed_draft(self, league_id: int) -> dict:
+        """Run ordinary management using already approved prospects, without AI."""
+        with write_transaction(self.session):
+            league = self.league(league_id)
+            operation = self.operation(league)
+            if operation.result.get("automated_draft_complete"):
+                return operation.result.get("automation_summary", {})
+            if operation.result.get("stage") == "rules_review":
+                raise DomainError("Prepare development under approved next-season rules before drafting")
+            teams = SeasonService.teams(self.session, league.id)
+            if len(teams) != 16:
+                raise DomainError("The annual draft requires sixteen active franchises")
+            self._ensure_active_gms(league, teams, league.current_season + 1)
+            season = SeasonService.season(self.session, league.id, league.current_season)
+            reviews = list(self.session.scalars(select(DevelopmentReview).where(DevelopmentReview.season_id == season.id)))
+            for review in reviews:
+                review.status = "approved"
+            retired_ids = {review.player_id for review in reviews if review.proposal.get("retire")}
+            for member in self.session.scalars(select(RosterMembership).join(Franchise).where(Franchise.league_id == league.id, RosterMembership.end_date.is_(None), RosterMembership.player_id.in_(retired_ids))):
+                member.end_date = date.today()
+                member.roster_status = "inactive"
+                record_activity(self.session, "retirement_roster_move", "An approved retirement closed the player's next-season roster assignment.", league=league, franchise_id=member.franchise_id, player_id=member.player_id)
+            self.session.flush()
+            prospects = list(self.session.scalars(select(DraftProspect).where(DraftProspect.league_id == league.id, DraftProspect.season == league.current_season + 1, DraftProspect.status == "approved").order_by(DraftProspect.id)))
+            pools = {team.id: [prospect for prospect in prospects if prospect.eligible_franchise_id == team.id] for team in teams}
+            recovery_signings = self._draft_approved_players(league, teams, pools)
+            summary = {"draft_prospects": len(prospects), "draft_selections": 16, "development_decisions": len(reviews), "draft_recovery_signings": recovery_signings}
+            operation.result = operation.result | {"automated_draft_complete": True, "automation_summary": summary, "automation_stage": "draft_complete"}
+            record_activity(self.session, "offseason_draft_automated", "GMs completed the annual draft using commissioner-approved prospects and legal roster transactions.", league=league)
         return summary
 
     def automate_lineups_and_free_agency(self, league_id: int) -> dict:
@@ -442,7 +540,7 @@ class OffseasonService:
                 for player_id, slot in decision.assignments:
                     self.session.add(RosterMembership(player_id=player_id, franchise_id=team.id, season=next_season, assigned_position=slot))
                 record_activity(self.session, "gm_lineup_applied", f"{team.name}'s GM set the next-season lineup and bench from the eligible roster.", league=league, franchise_id=team.id, gm_id=agent.gm_id)
-            summary = operation.result.get("automation_summary", {}) | {"established_free_agents_signed": signed, "automated_lineups": len(teams)}
+            summary = operation.result.get("automation_summary", {}) | {"established_free_agents_signed": signed + operation.result.get("automation_summary", {}).get("draft_recovery_signings", 0), "automated_lineups": len(teams)}
             operation.result = operation.result | {"automation_summary": summary, "automation_stage": "lineups_complete"}
             record_activity(self.session, "offseason_management_automated", f"GMs filled established-player vacancies and set next-season lineups for {len(teams)} franchises.", league=league)
         return summary
@@ -506,11 +604,9 @@ class OffseasonService:
                         self.session.add(RosterMembership(player_id=player.id, franchise_id=membership.franchise_id, season=next_season, assigned_position=membership.assigned_position))
             for injury in self.session.scalars(select(PlayerInjury).where(PlayerInjury.season_id == season.id, PlayerInjury.remaining_games > 0)):
                 injury.remaining_games = 0
-            times = self.session.execute(select(func.min(SeasonGame.played_at), func.max(SeasonGame.played_at)).where(SeasonGame.season_id == season.id, SeasonGame.played_at.is_not(None))).one()
-            if times[0] and times[1]:
-                gm_ids = set(self.session.scalars(select(GeneralManagerTenure.gm_id).join(Franchise).where(Franchise.league_id == league.id, GeneralManagerTenure.started_at <= times[1], or_(GeneralManagerTenure.ended_at.is_(None), GeneralManagerTenure.ended_at >= times[0]))))
-                for gm_id in gm_ids:
-                    self.session.get(GeneralManager, gm_id).executive_experience += 1
+            from app.services.gm_careers import executive_season_participants
+            for gm_id in executive_season_participants(self.session, season):
+                self.session.get(GeneralManager, gm_id).executive_experience += 1
             self.session.flush()
             # Require complete next-season lineups and GMs before committing any
             # historical change; all review applications roll back on failure.

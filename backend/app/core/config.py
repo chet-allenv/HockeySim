@@ -1,6 +1,7 @@
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,6 +20,17 @@ class Settings(BaseSettings):
     ai_max_output_tokens: int = Field(default=1200, ge=100, le=2000)
     chatgpt_runtime_url: str = "http://127.0.0.1:8765"
     chatgpt_runtime_key: SecretStr | None = None
+
+    @field_validator("chatgpt_runtime_url")
+    @classmethod
+    def local_runtime_only(cls, value: str) -> str:
+        target = urlsplit(value)
+        if (target.scheme != "http" or target.hostname not in {"127.0.0.1", "localhost", "::1"}
+                or target.username is not None or target.password is not None
+                or target.path not in {"", "/"} or target.query or target.fragment
+                or (target.port is not None and not 1 <= target.port <= 65535)):
+            raise ValueError("The ChatGPT runtime must be an HTTP loopback origin without credentials, path, query, or fragment")
+        return value.rstrip("/")
 
     @property
     def database_url(self) -> str:

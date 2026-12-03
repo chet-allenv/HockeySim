@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api/client'
-import { Empty, Panel } from '../components/ui'
+import { Empty, State } from '../components/ui'
 import { useLeague } from '../hooks/useLeague'
+import '../styles/conferences.css'
 
 export function ConferenceAssignments() {
   const {league} = useLeague()
@@ -13,7 +14,40 @@ export function ConferenceAssignments() {
   const defaults = useMutation({mutationFn: () => api.assignDefaultConferences(league!.id), onSuccess: async () => {await cache.invalidateQueries()}})
   useEffect(() => {if (teams.data) setDrafts(Object.fromEntries(teams.data.map(team => [team.id, team.conference ?? ''])))}, [teams.data])
   if (!league || !['setup', 'offseason'].includes(league.current_phase)) return null
-  const assigned = teams.data?.filter(team => team.active && team.conference) ?? []
-  const conferences = [...new Set(assigned.map(team => team.conference!))]
-  return <Panel title="Conference alignment" label={league.current_phase === 'offseason' ? 'NEXT SEASON' : 'SETUP'}><div className="management-body"><p className="muted">Assign franchises after creating them. Use two conference names with up to eight active franchises each. The first season needs an approved alignment; later changes belong in the offseason.</p>{conferences.length < 2 && <p className="muted">Current conference names: {conferences.join(', ') || 'none yet'}. You can enter the names you want, such as East and West.</p>}{teams.data?.length ? <><div className="management-actions">{teams.data.filter(team => team.active && !team.conference).length > 0 && <button className="button subtle" disabled={defaults.isPending || mutation.isPending || teams.data.filter(team => team.active).length !== 16} onClick={() => defaults.mutate()}>{defaults.isPending ? 'Balancing conferences…' : 'Fill balanced conference defaults'}</button>}</div><p className="muted">Defaults preserve existing assignments and fill the remaining places evenly, using East and West when no conference names exist. You can edit any assignment below.</p><div className="conference-assignment-list">{teams.data.filter(team => team.active).map(team => {const value = drafts[team.id] ?? team.conference ?? ''; return <div className="conference-assignment-row" key={team.id}><span className="team-monogram" style={{background: team.primary_color, color: team.secondary_color}}>{team.abbreviation}</span><strong>{team.name}</strong><input aria-label={`${team.name} conference`} list="conference-options" value={value} maxLength={60} placeholder="Conference name" onChange={event => setDrafts({...drafts, [team.id]: event.target.value})}/><button className="button subtle" disabled={mutation.isPending || defaults.isPending || !value.trim() || value.trim() === (team.conference ?? '')} onClick={() => mutation.mutate({id: team.id, conference: value.trim()})}>Assign</button></div>})}<datalist id="conference-options">{conferences.map(conference => <option key={conference} value={conference}/>)}</datalist></div></> : <Empty title="Create franchises first.">Their conference assignments will appear here.</Empty>}{(mutation.error || defaults.error) && <p role="alert" className="form-error">{mutation.error?.message ?? defaults.error?.message}</p>}</div></Panel>
+  const active = teams.data?.filter(team => team.active) ?? []
+  const conferences = [...new Set(active.flatMap(team => team.conference ? [team.conference] : []))]
+  const unassigned = active.filter(team => !team.conference)
+  const groups = conferences.map(name => ({name, members: active.filter(team => team.conference === name)}))
+  if (unassigned.length) groups.push({name: 'Unassigned', members: unassigned})
+  const busy = mutation.isPending || defaults.isPending
+
+  return <section className="conference-board" aria-label="Conference assignments">
+    <header>
+      <p>{active.length - unassigned.length} of {active.length} teams assigned. Each conference holds up to eight teams.</p>
+      {unassigned.length > 0 && <button className="button subtle" disabled={busy || active.length !== 16} onClick={() => defaults.mutate()}>
+        {defaults.isPending ? 'Balancing?' : 'Balance unassigned teams'}
+      </button>}
+    </header>
+    {(mutation.error || defaults.error) && <p role="alert" className="form-error">{mutation.error?.message ?? defaults.error?.message}</p>}
+    <State loading={teams.isPending} error={teams.error}>
+      {active.length === 0 ? <Empty title="Create teams first">Conference assignments will appear here.</Empty> : <div className="conference-columns">
+        {groups.map(({name, members}, index) => <section className="conference-group" key={index}>
+          <h3>{name}<small>{members.length} teams</small></h3>
+          <ul>{members.map(team => {
+            const value = drafts[team.id] ?? team.conference ?? ''
+            return <li key={team.id}>
+              <details>
+                <summary><span className="team-monogram" style={{background: team.primary_color, color: team.secondary_color}}>{team.abbreviation}</span><strong>{team.name}</strong><span className="conference-edit" aria-label={`Edit conference for ${team.name}`}>Edit</span></summary>
+                <form onSubmit={event => {event.preventDefault(); if (!busy && value.trim() && value.trim() !== team.conference) mutation.mutate({id: team.id, conference: value.trim()})}}>
+                  <label>Conference<input aria-label={`${team.name} conference`} list={`conference-options-${league.id}`} value={value} maxLength={60} placeholder="e.g. East" onChange={event => setDrafts(previous => ({...previous, [team.id]: event.target.value}))}/></label>
+                  <button className="button subtle" disabled={busy || !value.trim() || value.trim() === team.conference}>Save</button>
+                </form>
+              </details>
+            </li>
+          })}</ul>
+        </section>)}
+      </div>}
+    </State>
+    <datalist id={`conference-options-${league.id}`}>{conferences.map(name => <option key={name} value={name}/>)}</datalist>
+  </section>
 }

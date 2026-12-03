@@ -1,0 +1,137 @@
+"""Frozen event-engine-3 simulation for historical replay and interrupted seasons."""
+from collections import Counter
+from random import Random
+
+from app.simulation.game import HockeyEvent, PlayedGame, TeamLineup, validate_game
+from app.simulation.policy import RulesProposal
+
+
+def simulate_game(home: TeamLineup, away: TeamLineup, seed: int, policy: RulesProposal, playoff: bool = False) -> PlayedGame:
+    home.validate()
+    away.validate()
+    if home.id == away.id or {p.id for p in [*home.starters.values(), *home.bench]} & {p.id for p in [*away.starters.values(), *away.bench]}:
+        raise ValueError("Opponents and player identities must be distinct")
+    rng = Random(seed)
+    form = {player.id: rng.uniform(-1, 1) * (100 - player.consistency) / 10 + (player.morale - 50) / 25 for team in (home, away) for player in (*team.starters.values(), *team.bench)}
+    events: list[HockeyEvent] = []
+    participants = {(p.id, team.id, slot == "G") for team in (home, away) for slot, p in team.starters.items()}
+    penalties: dict[int, list[tuple[int, int]]] = {home.id: [], away.id: []}
+    penalty_until: dict[int, int] = {}
+    goals = Counter()
+
+    def emit(second, kind, team, player=None, **kwargs):
+        events.append(HockeyEvent(len(events) + 1, second, kind, team.id, player.id if player else None, **kwargs))
+        if player:
+            participants.add((player.id, team.id, player.id == team.starters["G"].id))
+
+    def minute(start: int, sudden_death: bool = False) -> bool:
+        actions = []
+        for team, opponent in ((home, away), (away, home)):
+            penalties[team.id] = [(until, player_id) for until, player_id in penalties[team.id] if until > start]
+            discipline = sum(p.attributes["discipline"] for p in team.skaters()) / 5
+            available_penalty_candidates = [player for player in team.skaters() if penalty_until.get(player.id, 0) <= start]
+            if rng.random() < .025 * (125 - discipline) / 50 and available_penalty_candidates:
+                player = rng.choice(available_penalty_candidates)
+                actions.append((start, "penalty", team, opponent, player))
+            pressure = (sum(p.attributes["passing"] + p.attributes["skating"] for p in team.skaters()) - sum(p.attributes["defense"] + p.attributes["hockey_iq"] for p in opponent.skaters())) / 5000
+            strength_factor = max(.5, 1 + .13 * (len(penalties[opponent.id]) - len(penalties[team.id])))
+            attempts = policy.attempts_per_minute * strength_factor * max(.7, 1 + pressure)
+            count = int(attempts) + int(rng.random() < attempts % 1)
+            for _ in range(count):
+                reserves = [p for p in team.bench if p.position != "G"]
+                skaters = [player for player in team.skaters() + reserves if penalty_until.get(player.id, 0) <= start]
+                if not skaters:
+                    continue
+                weights = [max(1, p.attributes["shooting"] - 20) * (1.25 if p.position in ("C", "LW", "RW") else .65) * (.85 if p in reserves else 1) for p in skaters]
+                player = rng.choices(skaters, weights=weights)[0]
+                actions.append((start + rng.randrange(60), "attempt", team, opponent, player))
+        actions.sort(key=lambda action: action[0])
+        for second, kind, team, opponent, player in actions:
+            for franchise_id in (team.id, opponent.id):
+                penalties[franchise_id] = [(until, player_id) for until, player_id in penalties[franchise_id] if until > second]
+            if kind == "penalty":
+                penalties[team.id].append((second + 120, player.id))
+                penalty_until[player.id] = second + 120
+                emit(second, "penalty", team, player, duration=2)
+                continue
+            if penalty_until.get(player.id, 0) > second:
+                continue
+            defense = sum(p.attributes["defense"] for p in opponent.skaters()) / 5
+            block = max(.05, min(.3, .12 + (defense - 75) / 500))
+            if rng.random() < block:
+                emit(second, "blocked_shot", team, player)
+                continue
+            if rng.random() < .28 - (player.attributes["shooting"] - 75) / 500:
+                emit(second, "missed_shot", team, player)
+                continue
+            goalie = opponent.starters["G"]
+            goalie_quality = sum(goalie.goalie_attributes[key] for key in ("reflexes", "positioning", "glove", "blocking", "rebound_control")) / 5 + form[goalie.id]
+            attack = .55 * player.attributes["shooting"] + .2 * player.attributes["hockey_iq"] + .25 * player.attributes["skating"] + form[player.id]
+            advantage = len(penalties[opponent.id]) - len(penalties[team.id])
+            strength = "power_play" if advantage > 0 else "short_handed" if advantage < 0 else "even"
+            probability = policy.scoring_probability * max(.35, 1 + (attack - goalie_quality) / 85 + (75 - defense) / 250 + advantage * .15)
+            if team.id == home.id:
+                probability *= 1 + policy.home_advantage
+            if "sniper" in player.archetype.casefold():
+                probability *= 1.04
+            if rng.random() >= min(.4, probability):
+                emit(second, "save", team, player, goalie_id=goalie.id, strength=strength)
+                continue
+            helpers = [p for p in [*team.skaters(), *team.bench] if p.id != player.id and p.position != "G" and penalty_until.get(p.id, 0) <= second]
+            assists = []
+            for chance in (.82, .65):
+                if helpers and rng.random() < chance:
+                    helper = rng.choices(helpers, weights=[p.attributes["passing"] for p in helpers])[0]
+                    assists.append(helper.id)
+                    helpers.remove(helper)
+                    participants.add((helper.id, team.id, False))
+            emit(second, "goal", team, player, goalie_id=goalie.id, assists=tuple(assists), strength=strength)
+            goals[team.id] += 1
+            if advantage > 0 and penalties[opponent.id]:
+                _, returning = penalties[opponent.id].pop(0)
+                penalty_until[returning] = second
+            if sudden_death:
+                return True
+        return False
+
+    for index in range(60):
+        minute(index * 60)
+    decision = "regulation"
+    elapsed = 3600
+    if goals[home.id] == goals[away.id]:
+        decision = "overtime"
+        for index in range(1000 if playoff else policy.overtime_minutes):
+            elapsed = 3600 + index * 60
+            if minute(elapsed, True):
+                break
+        else:
+            if playoff:
+                raise ValueError("Playoff overtime failed to resolve within the safety limit")
+        if goals[home.id] == goals[away.id]:
+            decision = "shootout"
+            shootout = Counter()
+            for round_index in range(1000):
+                for team, opponent in ((home, away), (away, home)):
+                    shooter = sorted(team.skaters(), key=lambda p: (-p.attributes["shooting"], p.id))[round_index % 5]
+                    goalie = opponent.starters["G"]
+                    chance = max(.1, min(.65, .3 + (shooter.attributes["shooting"] - goalie.goalie_attributes["reflexes"]) / 200))
+                    successful = rng.random() < chance
+                    emit(3600 + policy.overtime_minutes * 60 + round_index * 2 + (team.id == away.id), "shootout_attempt", team, shooter, goalie_id=goalie.id, successful=successful)
+                    shootout[team.id] += int(successful)
+                remaining = max(0, policy.shootout_rounds - round_index - 1)
+                if (round_index + 1 >= policy.shootout_rounds and shootout[home.id] != shootout[away.id]) or abs(shootout[home.id] - shootout[away.id]) > remaining:
+                    winner = home if shootout[home.id] > shootout[away.id] else away
+                    emit(3602 + policy.overtime_minutes * 60 + round_index * 2, "shootout_decision", winner)
+                    break
+            else:
+                raise ValueError("Shootout failed to resolve within the safety limit")
+    last_second = max(3600, max((event.second for event in events), default=elapsed))
+    for team in (home, away):
+        for player in team.starters.values():
+            probability = policy.injury_probability * (150 - player.attributes["stamina"]) / 75 * (player.injury_proneness + 25) / 75
+            if rng.random() < probability:
+                emit(last_second + 1, "injury", team, player, duration=rng.randint(1, policy.injury_max_games))
+    result = PlayedGame(home.id, away.id, tuple(events), tuple(sorted(participants)), decision)
+    validate_game(result)
+    return result
+
