@@ -1,4 +1,3 @@
-from datetime import date
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -200,7 +199,7 @@ class TradeService:
                 raise DomainError("Both projected franchises need valid complete lineups within capacity")
             originals = list(self.session.scalars(select(RosterMembership).where(RosterMembership.franchise_id.in_([agent.franchise_id for agent in agents]), RosterMembership.end_date.is_(None))))
             for member in originals:
-                member.end_date = date.today()
+                member.end_date = league.current_date
                 member.roster_status = "inactive"
             self.session.flush()
             for agent, decision in zip(agents, decisions):
@@ -208,7 +207,7 @@ class TradeService:
                     player = self.leagues.require(Player, player_id)
                     rating_season = league.current_season + 1 if any(a.season == league.current_season + 1 for a in player.attributes) else league.current_season
                     self.leagues.validate_roster_position(player, position, rating_season)
-                    self.session.add(RosterMembership(player_id=player_id, franchise_id=agent.franchise_id, season=rating_season, assigned_position=position))
+                    self.session.add(RosterMembership(player_id=player_id, franchise_id=agent.franchise_id, season=rating_season, start_date=league.current_date, assigned_position=position))
                 record_activity(self.session, "trade_completed", f"Trade #{record.id} completed: {len(record.offered_player_ids)} players exchanged for {len(record.requested_player_ids)}. Prior affiliations were preserved.", league=league, franchise_id=agent.franchise_id)
             record.status = "completed"
             record.completed_at = utcnow()

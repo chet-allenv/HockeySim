@@ -18,6 +18,7 @@ class League(Base):
     name: Mapped[str] = mapped_column(String(120), unique=True)
     current_season: Mapped[int] = mapped_column(default=1)
     current_phase: Mapped[str] = mapped_column(String(24), default="setup")
+    current_date: Mapped[date] = mapped_column(Date, default=date(2000, 9, 1), server_default=text("'2000-09-01'"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -122,10 +123,12 @@ class RosterMembership(Base):
     player_id: Mapped[int] = mapped_column(ForeignKey("players.id"), index=True)
     franchise_id: Mapped[int] = mapped_column(ForeignKey("franchises.id"), index=True)
     season: Mapped[int] = mapped_column(Integer)
-    start_date: Mapped[date] = mapped_column(Date, default=date.today)
+    start_date: Mapped[date] = mapped_column(Date, default=date(2000, 9, 1))
     end_date: Mapped[date | None] = mapped_column(Date)
     roster_status: Mapped[str] = mapped_column(String(16), default="active")
     assigned_position: Mapped[str] = mapped_column(String(2))
+    injured_reserve: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
+    injury_replacement: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
 
 
 class GeneralManager(Base):
@@ -216,6 +219,7 @@ class CommissionerActivity(Base):
     player_id: Mapped[int | None] = mapped_column(ForeignKey("players.id"))
     gm_id: Mapped[int | None] = mapped_column(ForeignKey("general_managers.id"))
     season: Mapped[int | None] = mapped_column(Integer)
+    event_date: Mapped[date | None] = mapped_column(Date)
     event_type: Mapped[str] = mapped_column(String(40))
     summary: Mapped[str] = mapped_column(String(600))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

@@ -139,7 +139,7 @@ class GMCareerService:
                 preferences = profile.preferences if profile else {}
                 patience = max(0, min(1, float(preferences.get('patience', .5))))
                 minimum_tenure = 3 + int(patience >= .75)
-                poor = bool(current and league.current_season - current.started_season + 1 >= minimum_tenure and len(results) == 3 and [item.season for item in results] == list(range(league.current_season, league.current_season - 3, -1)) and all(item.games == 80 and item.season >= current.started_season and item.points_fraction < .35 for item in results))
+                poor = bool(current and league.current_season - current.started_season + 1 >= minimum_tenure and len(results) == 3 and [item.season for item in results] == list(range(league.current_season, league.current_season - 3, -1)) and all(item.games in (40, 80) and item.season >= current.started_season and item.points_fraction < .35 for item in results))
                 if gm is None or poor and replacements < 2:
                     # A dismissed executive cannot bounce straight into another
                     # franchise's job during the same offseason run.

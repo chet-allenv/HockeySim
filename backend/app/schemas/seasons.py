@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
@@ -37,6 +37,14 @@ class RunPhase(Schema):
     seed: int = Field(default=42, ge=0, lt=2**63)
 
 
+class CalendarAdvance(Schema):
+    expected_season: int = Field(ge=1)
+    request_key: UUID
+    seed: int = Field(default=42, ge=0, lt=2**63)
+    through_date: date
+    expected_schedule_round: int | None = Field(default=None, ge=1)
+
+
 class OperationOut(Schema):
     id: int
     league_id: int
@@ -65,6 +73,7 @@ class GameOut(Schema):
     competition: str
     game_number: int
     schedule_round: int
+    scheduled_date: date | None = None
     series_id: int | None
     home_franchise_id: int
     away_franchise_id: int
@@ -72,6 +81,17 @@ class GameOut(Schema):
     away_goals: int | None
     decision: str | None
     played_at: datetime | None
+
+
+class SeriesGameOut(Schema):
+    id: int
+    game_number: int
+    scheduled_date: date | None = None
+    home_franchise_id: int
+    away_franchise_id: int
+    home_goals: int
+    away_goals: int
+    decision: str
 
 
 class SeriesOut(Schema):
@@ -83,3 +103,4 @@ class SeriesOut(Schema):
     winner_franchise_id: int | None
     home_wins: int
     away_wins: int
+    games: list[SeriesGameOut] = Field(default_factory=list)

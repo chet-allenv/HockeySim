@@ -1,6 +1,6 @@
 export type Position = 'C' | 'LW' | 'RW' | 'LD' | 'RD' | 'G'
 export type Slot = Position | 'B1' | 'B2' | 'B3'
-export interface League { id: number; name: string; current_season: number; current_phase: string; created_at: string; updated_at: string }
+export interface League { id: number; name: string; current_season: number; current_phase: string; current_date: string; created_at: string; updated_at: string }
 export interface FranchiseInput { league_id: number; name: string; abbreviation: string; conference: string | null; character_universe: string; description: string; primary_color: string; secondary_color: string; founding_season: number; active: boolean; logo_path?: string | null }
 export interface Franchise extends FranchiseInput { id: number; roster_count: number; general_manager_id: number | null; general_manager_name: string | null }
 export interface Attributes { season: number; skating: number; shooting: number; passing: number; defense: number; physicality: number; hockey_iq: number; stamina: number; discipline: number }
@@ -19,4 +19,4 @@ export interface LineupEntry { player_id: number; membership_id: number; assigne
 export interface GMTenure { id: number; gm_id: number; franchise_id: number; started_season: number; ended_season: number | null; contracted_through_season?: number | null; started_at: string; ended_at: string | null; end_reason: 'dismissed' | 'replaced' | null; record_source: 'commissioner' | 'migration_snapshot' }
 export interface GMAppointmentInput { gm_id: number | null; expected_tenure_id: number | null }
 export interface GMAppointmentResult { tenure: GMTenure | null; changed: boolean }
-export interface Activity { id: number; league_id: number | null; franchise_id: number | null; player_id: number | null; gm_id: number | null; season: number | null; event_type: string; summary: string; created_at: string }
+export interface Activity { id: number; league_id: number | null; franchise_id: number | null; player_id: number | null; gm_id: number | null; season: number | null; event_date?: string | null; event_type: string; summary: string; created_at: string }

@@ -6,5 +6,6 @@ import './styles/roster.css'
 import './styles/activity.css'
 import './styles/seasons.css'
 import './styles/management.css'
+import './styles/season-center.css'
 
 createRoot(document.getElementById('root')!).render(<StrictMode><App/></StrictMode>)

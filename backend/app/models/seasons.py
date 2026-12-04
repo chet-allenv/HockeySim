@@ -1,7 +1,7 @@
 """Season records reference stable identities; game events own statistical truth."""
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, JSON, String, UniqueConstraint
+from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Integer, JSON, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.session import Base
@@ -56,6 +56,7 @@ class SeasonGame(Base):
     competition: Mapped[str] = mapped_column(String(16))
     game_number: Mapped[int] = mapped_column(Integer)
     schedule_round: Mapped[int] = mapped_column(Integer)
+    scheduled_date: Mapped[date | None] = mapped_column(Date)
     series_id: Mapped[int | None] = mapped_column(ForeignKey("playoff_series.id"), index=True)
     home_franchise_id: Mapped[int] = mapped_column(ForeignKey("franchises.id"), index=True)
     away_franchise_id: Mapped[int] = mapped_column(ForeignKey("franchises.id"), index=True)
@@ -82,6 +83,7 @@ class PlayerInjury(Base):
     __table_args__ = (UniqueConstraint("player_id", "game_id"), CheckConstraint("remaining_games >= 0"))
     id: Mapped[int] = mapped_column(primary_key=True)
     player_id: Mapped[int] = mapped_column(ForeignKey("players.id"), index=True)
+    replacement_player_id: Mapped[int | None] = mapped_column(ForeignKey("players.id"))
     game_id: Mapped[int] = mapped_column(ForeignKey("season_games.id"))
     franchise_id: Mapped[int] = mapped_column(ForeignKey("franchises.id"), index=True)
     season_id: Mapped[int] = mapped_column(ForeignKey("league_seasons.id"), index=True)

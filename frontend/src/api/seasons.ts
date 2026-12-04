@@ -1,5 +1,5 @@
 import { request } from './client'
-import type { Injury, LeagueSeason, Operation, PlayerStatistics, PlayoffSeries, RulesVersion, ScheduledGame, StandingsRow } from '../types/seasons'
+import type { Injury, LeagueSeason, Operation, PlayerStatistics, PlayoffSeries, RulesVersion, ScheduledGame, SeasonCalendar, StandingsRow } from '../types/seasons'
 
 const post = <T>(path: string, body: unknown = {}) => request<T>(path, {method: 'POST', body: JSON.stringify(body)})
 export const seasonsAPI = {
@@ -14,6 +14,8 @@ export const seasonsAPI = {
   standings: (id: number, season: number) => request<StandingsRow[]>(`/leagues/${id}/seasons/${season}/standings`),
   statistics: (id: number, season: number, competition: string) => request<PlayerStatistics[]>(`/leagues/${id}/seasons/${season}/statistics?competition=${competition}`),
   games: (id: number, season: number, competition: string, offset: number) => request<ScheduledGame[]>(`/leagues/${id}/seasons/${season}/games?competition=${competition}&offset=${offset}&limit=25`),
+  calendar: (id: number, season: number) => request<SeasonCalendar>(`/leagues/${id}/seasons/${season}/calendar`),
+  advanceCalendar: (id: number, season: number, seed: number, throughDate: string, expectedScheduleRound?: number) => post<Operation>(`/leagues/${id}/calendar/advance`, {expected_season: season, request_key: crypto.randomUUID(), seed, through_date: throughDate, expected_schedule_round: expectedScheduleRound}),
   playoffs: (id: number, season: number) => request<PlayoffSeries[]>(`/leagues/${id}/seasons/${season}/playoffs`),
   injuries: (id: number) => request<Injury[]>(`/leagues/${id}/injuries`),
 }

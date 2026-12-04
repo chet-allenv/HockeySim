@@ -22,6 +22,7 @@ class LeagueCreate(Schema):
 class LeagueOut(LeagueCreate):
     id: int
     current_phase: str
+    current_date: date
     created_at: datetime
     updated_at: datetime
 
@@ -166,6 +167,8 @@ class RosterOut(Schema):
     end_date: date | None
     roster_status: str
     assigned_position: str
+    injured_reserve: bool = False
+    injury_replacement: bool = False
 
 
 class PlayerOut(ImageFields):
@@ -286,6 +289,7 @@ class ActivityOut(Schema):
     player_id: int | None
     gm_id: int | None
     season: int | None
+    event_date: date | None
     event_type: str
     summary: str
     created_at: datetime

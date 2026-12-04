@@ -1,6 +1,4 @@
 """Commissioner founding-roster corrections, serialized and history-preserving."""
-from datetime import date
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -26,8 +24,8 @@ class RosterService:
         return team, league
 
     @staticmethod
-    def close(membership: RosterMembership) -> None:
-        membership.end_date = date.today()
+    def close(membership: RosterMembership, league: League) -> None:
+        membership.end_date = league.current_date
         membership.roster_status = "inactive"
 
     def assign(self, player_id: int, data: RosterAssignment) -> AssignmentResult:
@@ -46,7 +44,7 @@ class RosterService:
             if data.franchise_id is None:
                 if current:
                     source, league = self.require_setup_team(current.franchise_id)
-                    self.close(current)
+                    self.close(current, league)
                     record_activity(self.session, "roster_released", f"{player.name} was released from {source.name}.", league=league, franchise_id=source.id, player_id=player.id)
                 return AssignmentResult(membership=None, changed=current is not None)
             team, league = self.require_setup_team(data.franchise_id)
@@ -60,7 +58,7 @@ class RosterService:
                 return AssignmentResult(membership=RosterOut.model_validate(current), changed=False)
             if current:
                 source = self.leagues.require(Franchise, current.franchise_id)
-                self.close(current)
+                self.close(current, league)
                 # Free the old partial-index slot before inserting its successor.
                 self.session.flush()
             self.leagues.assign_roster(player, team.id, data.assigned_position, league.current_season)
@@ -98,12 +96,13 @@ class RosterService:
                     changed.append(entry)
             # Close every changed row first, allowing atomic starting/bench swaps.
             for entry in changed:
-                self.close(current[entry.player_id])
+                self.close(current[entry.player_id], league)
             self.session.flush()
             for entry in changed:
                 self.session.add(RosterMembership(
                     player_id=entry.player_id, franchise_id=team.id,
-                    season=current[entry.player_id].season, assigned_position=entry.assigned_position,
+                    season=current[entry.player_id].season, start_date=league.current_date,
+                    assigned_position=entry.assigned_position,
                 ))
             if changed:
                 record_activity(self.session, "lineup_changed", f"{team.name}'s lineup was updated ({len(changed)} players changed slots).", league=league, franchise_id=team.id)

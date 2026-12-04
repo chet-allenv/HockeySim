@@ -16,15 +16,18 @@
 |---|---|
 | Franchises | 16 |
 | Conferences | 2, with 8 teams each |
-| Regular season | 80 games per franchise |
-| Total regular-season games | 640 |
+| Proposed regular season | 40 games per franchise |
+| Total games under proposed format | 320 |
 | Standings points | Win 2; overtime/shootout loss 1; regulation loss 0 |
 | Playoff qualifiers | Top 4 per conference |
 | Playoff rounds | Conference semifinals, conference finals, championship final |
 | Series format | Best of 7, first to 4 wins |
 | League phase progression | Setup → Regular season → Playoffs → Offseason → Next season |
 
-- Schedule generation must give each franchise exactly 80 games, with no duplicate game IDs and no team playing itself.
+- New seasons use the proposed 40-game format; historical rule versions retain their recorded 80-game format where applicable.
+- The in-game calendar begins on September 1, 2000 for Season 1. Each following season begins September 1 of the next in-game year.
+- Regular-season games are assigned in-game dates from September through March. Advancing the calendar simulates games through a selected date while preserving completed game records; roster and activity history use the same league clock.
+- Schedule generation must give each franchise the game count in its approved rules, with no duplicate game IDs and no team playing itself.
 - Conference alignment, schedule balancing, tiebreakers, overtime format, and home-ice rules require commissioner approval before the first full season (**TBD**).
 - A regular season and its playoffs are **separate operations**. Running a season must not silently advance the playoffs or offseason.
 - Playoff series must end when one team reaches four wins; do not force seven games or overtime finishes.
@@ -112,7 +115,7 @@ Goalie attributes, on a 1–99 scale:
 - Player archetypes, attributes, lineups, team strategy, morale, and injuries must meaningfully influence results.
 - Simulate underlying games/events, then **derive** team and player statistics. Never independently invent aggregate totals that fail to reconcile.
 - For every game, validate final scores, credited goals/assists, shots, goalie saves/goals allowed (accounting explicitly for empty-net situations), and standings points.
-- For every season, validate 640 games, 80 games per team, wins/losses consistency, team goals for/against, player totals, and playoff advancement.
+- For every season, validate the game count in its approved rules, the corresponding games per team, wins/losses consistency, team goals for/against, player totals, and playoff advancement.
 - Seed the random number generator, store seed and engine version, and support reproducible replays from an equivalent checkpoint.
 - Injuries should occur at plausible rates, be logged, affect eligibility and performance, and have explicit recovery handling.
 

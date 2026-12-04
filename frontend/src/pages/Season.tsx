@@ -8,6 +8,8 @@ import { jobsAPI } from '../api/jobs'
 import { Empty, PageHeader, State, humanize } from '../components/ui'
 import { useLeague } from '../hooks/useLeague'
 import { ConferenceAssignments } from '../features/ConferenceAssignments'
+import { SeasonCalendar } from '../features/SeasonCalendar'
+import { PlayoffBracket } from '../features/PlayoffBracket'
 import { Pagination } from '../components/Pagination'
 import '../styles/season-center.css'
 
@@ -19,7 +21,7 @@ function MissingRosterBriefs({teams}: {teams: {id: number; name: string}[]}) {
 export function Season() {
   const {league, isPending, error} = useLeague()
   const cache = useQueryClient()
-  const [view, setView] = useState<'overview' | 'standings' | 'schedule' | 'players'>('overview')
+  const [view, setView] = useState<'overview' | 'calendar' | 'standings' | 'playoffs' | 'schedule' | 'players'>('overview')
   const [selected, setSelected] = useState<number>()
   const [competition, setCompetition] = useState('regular')
   const [leaderSearch, setLeaderSearch] = useState('')
@@ -48,6 +50,10 @@ export function Season() {
   const season = seasons.data?.find(s => s.season === selected) ?? seasons.data?.[0]
   const currentSeason = seasons.data?.find(s => s.season === league?.current_season)
   const playoffsReady = !!currentSeason && ['regular_complete', 'playoffs_running'].includes(currentSeason.status)
+  useEffect(() => {
+    if (currentSeason?.status === 'regular_running') setView('calendar')
+    if (currentSeason?.status === 'playoffs_running') setView('playoffs')
+  }, [currentSeason?.status])
   const ranking = useQuery({queryKey: ['standings', league?.id, season?.season], queryFn: () => seasonsAPI.standings(league!.id, season!.season), enabled: !!season && !!league})
   const statistics = useQuery({queryKey: ['statistics', league?.id, season?.season, competition], queryFn: () => seasonsAPI.statistics(league!.id, season!.season, competition), enabled: !!season && !!league})
   const games = useQuery({queryKey: ['games', league?.id, season?.season, competition, offset], queryFn: () => seasonsAPI.games(league!.id, season!.season, competition, offset), enabled: !!season && !!league})
@@ -126,21 +132,23 @@ export function Season() {
     ? <Link className="button primary" to="/offseason">Open offseason</Link>
     : activeJob
       ? <p role="status">{humanize(activeJob.kind)} is {humanize(activeJob.status).toLowerCase()}.</p>
-          : phase === 'setup' && !foundingReady && !needsFounding && !validation.data?.ready
+        : phase === 'setup' && !foundingReady && !needsFounding && !validation.data?.ready
         ? <Link className="button primary" to="/franchises">Finish team setup</Link>
         : phase === 'setup' && needsFounding
           ? <a className="button primary" href="#founding-rosters">{pack ? 'Review founding roster' : 'Set up founding rosters'}</a>
           : phase === 'setup' && !validation.data?.ready
             ? <Link className="button primary" to="/rules">Review rules</Link>
             : playoffsReady
-              ? <button className="button primary" disabled={run.isPending} onClick={() => run.mutate('playoffs')}>Run / resume playoffs</button>
-              : <button className="button primary" disabled={run.isPending || !regularReady} onClick={() => run.mutate('regular')}>Run / resume regular season</button>
+              ? <button className="button primary" onClick={() => setView('playoffs')}>Open playoff bracket</button>
+              : phase === 'regular_season'
+                ? <button className="button primary" onClick={() => setView('calendar')}>Open season calendar</button>
+                : <button className="button primary" disabled={!regularReady} onClick={() => setView('calendar')}>{currentSeason ? 'Open season calendar' : 'Start season calendar'}</button>
   return <State loading={isPending || (!!league && seasons.isPending)} error={error || seasons.error || validation.error || teams.error}>
     <div className="sport-page season-page">
       {!league ? <Empty title="Your league comes first." action={<Link className="button primary" to="/settings">Create your league</Link>}>Set up your league before scheduling games.</Empty> : <>
         <PageHeader label={league.name} title={`Season ${league.current_season}`}>{phaseLabel}</PageHeader>
         <nav className="season-views" aria-label="Season views">
-          {(['overview', 'standings', 'schedule', 'players'] as const).map(item =>
+          {(['overview', 'calendar', 'standings', 'playoffs', 'schedule', 'players'] as const).map(item =>
             <button type="button" key={item} aria-pressed={view === item} onClick={() => setView(item)}>{humanize(item)}</button>
           )}
         </nav>
@@ -180,7 +188,7 @@ export function Season() {
         </section>}
 
         <section className="surface-card season-controls-card">
-          <div className="section-heading"><div><span className="eyebrow">GAME MANAGEMENT</span><h2>Season controls</h2><p>Manage progress and adjust the seed before starting a season.</p></div><span className="status-pill">{phaseLabel}</span></div>
+          <div className="section-heading"><div><span className="eyebrow">SEASON MODE</span><h2>Season controls</h2><p>Regular-season games advance from the calendar. Playoffs remain a separate phase.</p></div><span className="status-pill">{phaseLabel}</span></div>
           <details className="season-options"><summary>Simulation settings</summary>
             <div className="management-actions season-control-actions">
               <label>Random seed<input type="number" min={0} max={Number.MAX_SAFE_INTEGER} value={seed} onChange={event => setSeed(Number(event.target.value))}/></label>
@@ -188,7 +196,7 @@ export function Season() {
             </div>
           </details>
           {league.current_phase === 'setup' && !validation.data?.ready && <p className="muted">Before the first season, assign two conferences of eight, complete the rules review, and approve engine calibration.</p>}
-          {run.isPending && <p role="status" className="simulation-status">Starting the saved season job. Progress remains available when you return.</p>}
+          {run.isPending && <p role="status" className="simulation-status">Starting the saved playoff job. Progress remains available when you return.</p>}
           {run.error && <p role="alert" className="form-error">{run.error.message}</p>}
           <State loading={jobs.isPending} error={jobs.error}><div className="job-list">{phaseJobs.map(job => <article className="surface-card job-card" key={job.id}><div><span className="status-pill">{humanize(job.status)}</span><h3>{humanize(job.kind)}</h3><p role="status">{humanize(job.stage)} · {job.progress}%{job.cancel_requested ? ' · Cancelling at the next game boundary' : ''}</p><progress aria-label={`${humanize(job.kind)} progress`} value={job.progress} max={100}/>{job.error && <p role="alert" className="form-error">{job.error}</p>}</div><div className="management-actions">{job.can_resume && <button className="button primary" disabled={jobAction.isPending || !!activeJob} onClick={() => jobAction.mutate({id: job.id, action: 'resume'})}>Resume</button>}{job.can_cancel && <button className="button subtle" disabled={jobAction.isPending || job.cancel_requested} onClick={() => jobAction.mutate({id: job.id, action: 'cancel'})}>Cancel</button>}</div></article>)}</div></State>
           {jobAction.error && <p role="alert" className="form-error">{jobAction.error.message}</p>}
@@ -200,21 +208,25 @@ export function Season() {
         </section>}
 
         </>}
-        {view !== 'overview' && (season ? <>
+        {view === 'calendar' && league && <>
+          <SeasonCalendar leagueId={league.id} season={league.current_season} teams={activeTeams} seed={seed} currentDate={league.current_date ?? `${1999 + league.current_season}-09-01`} seasonExists={!!currentSeason} canAdvance={!!validation.data?.ready && !activeJob && ['setup', 'offseason', 'regular_season'].includes(phase ?? '') && (!currentSeason || currentSeason.status === 'regular_running')}/>
+          {currentSeason?.status === 'regular_complete' && <section className="surface-card season-next"><div><span className="eyebrow">REGULAR SEASON COMPLETE</span><h2>Playoff time</h2><p>The field is set. Open the bracket to see the matchups.</p></div><button className="button primary" onClick={() => setView('playoffs')}>Open playoff bracket</button></section>}
+        </>}
+        {view !== 'overview' && view !== 'calendar' && (season ? <>
           <section className="season-browser surface-card"><div className="section-heading"><div><span className="eyebrow">LEAGUE ARCHIVE</span><h2>Season record</h2></div><div className="season-filters"><label>Season<select aria-label="Season" value={season.season} onChange={event => {setSelected(Number(event.target.value)); setOffset(0)}}>{seasons.data?.map(s => <option key={s.id} value={s.season}>Season {s.season} · {humanize(s.status)}</option>)}</select></label><label>Competition<select aria-label="Competition" value={competition} onChange={event => {setCompetition(event.target.value); setOffset(0)}}><option value="regular">Regular season</option><option value="playoffs">Playoffs</option></select></label><span className="status-pill">Seed {season.random_seed} · Engine {season.engine_version}</span></div></div>
             {season.champion_franchise_id && <div className="champion-card"><span className="eyebrow">SEASON {season.season} CHAMPION</span><h3>{name(season.champion_franchise_id)}</h3></div>}
           </section>
           {view === 'standings' && <section className="surface-card"><div className="section-heading"><div><span className="eyebrow">TABLES</span><h2>Standings</h2></div><span className="status-pill">EVENT-BASED</span></div><State loading={ranking.isPending || teams.isPending} error={ranking.error || teams.error}><div className="table-wrap"><table><thead><tr>{['Franchise', 'GP', 'W', 'L', 'OTL', 'PTS', 'GF', 'GA', 'DIFF'].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>{ranking.data?.map(row => <tr key={row.franchise_id}><td><Link to={`/franchises/${row.franchise_id}`}>{name(row.franchise_id)}</Link></td>{[row.games, row.wins, row.losses, row.overtime_losses, row.points, row.goals_for, row.goals_against, row.goal_difference].map((v, i) => <td key={i}>{v}</td>)}</tr>)}</tbody></table></div></State></section>}
-          {view === 'standings' && !!playoffs.data?.length && <section className="surface-card"><div className="section-heading"><div><span className="eyebrow">FIRST TO FOUR WINS</span><h2>Playoff bracket</h2></div></div><div className="playoff-series-grid">{playoffs.data.map(series => <article className="game-scoreboard" key={series.id}><span className="eyebrow">ROUND {series.round_number}</span><div className="team-identity"><span>{name(series.home_franchise_id)}</span><strong>{series.home_wins}</strong></div><div className="team-identity"><span>{name(series.away_franchise_id)}</span><strong>{series.away_wins}</strong></div><p>{series.winner_franchise_id ? `Winner: ${name(series.winner_franchise_id)}` : 'Series in progress'}</p></article>)}</div></section>}
+          {view === 'playoffs' && <PlayoffBracket series={playoffs.data ?? []} teams={activeTeams} action={currentSeason?.status === 'regular_complete' ? <div className="bracket-start-action"><button className="button primary" disabled={run.isPending} onClick={() => run.mutate('playoffs')}>{run.isPending ? 'Preparing bracket…' : 'Set playoff bracket'}</button>{run.error && <p role="alert" className="form-error">{run.error.message}</p>}</div> : undefined}/>}
           {view === 'players' && <>
             <section className="surface-card"><label>Find a player<input aria-label="Filter season leaders by player" value={leaderSearch} onChange={event => setLeaderSearch(event.target.value)} placeholder="Search skater or goalie"/></label><p className="muted">Search within {humanize(competition)} stats for Season {season?.season}.</p></section>
             <section className="surface-card"><div className="section-heading"><div><span className="eyebrow">PLAYER LEADERS</span><h2>Top 10 skaters</h2></div><span className="status-pill">{humanize(competition)} · POINTS</span></div><State loading={statistics.isPending || players.isPending} error={statistics.error || players.error}>{skaterLeaders.length ? <div className="table-wrap"><table><thead><tr>{['Player', 'GP', 'G', 'A', 'PTS', 'SOG', 'PIM'].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>{skaterLeaders.map(row => <tr key={row.player_id}><td><Link to={`/players/${row.player_id}`}>{players.data?.find(p => p.id === row.player_id)?.name ?? `Player ${row.player_id}`}</Link></td>{[row.games, row.goals, row.assists, row.points, row.shots, row.penalty_minutes].map((v, i) => <td key={i}>{v}</td>)}</tr>)}</tbody></table></div> : <Empty title="No skater stats yet.">Totals appear after games are recorded.</Empty>}</State></section>
             <section className="surface-card"><div className="section-heading"><div><span className="eyebrow">GOALTENDING LEADERS</span><h2>Top 10 goalies</h2></div><span className="status-pill">{humanize(competition)} · SAVE %</span></div><State loading={statistics.isPending || players.isPending} error={statistics.error || players.error}>{goalieLeaders.length ? <div className="table-wrap"><table><thead><tr>{['Player', 'GP', 'W', 'SV', 'GA', 'SV%'].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>{goalieLeaders.map(row => <tr key={row.player_id}><td><Link to={`/players/${row.player_id}`}>{players.data?.find(p => p.id === row.player_id)?.name ?? `Player ${row.player_id}`}</Link></td>{[row.games, row.wins, row.saves, row.goals_allowed, row.shots_against ? row.save_percentage.toFixed(3) : '—'].map((v, i) => <td key={i}>{v}</td>)}</tr>)}</tbody></table></div> : <Empty title="No goalie stats yet.">Totals appear after games are recorded.</Empty>}</State></section>
           </>}
-          {view === 'schedule' && <section className="surface-card"><div className="section-heading"><div><span className="eyebrow">GAME LOG</span><h2>Schedule & results</h2></div><span className="status-pill">{humanize(competition)}</span></div><State loading={games.isPending} error={games.error}><div className="game-scoreboard-list">{games.data?.map(game => <article className="game-scoreboard" key={game.id}><span className="eyebrow"><Link to={`/games/${game.id}`}>GAME {game.game_number}</Link></span><div className="team-identity"><span>{name(game.home_franchise_id)}</span><strong>{game.home_goals === null ? '—' : game.home_goals}</strong></div><div className="team-identity"><span>{name(game.away_franchise_id)}</span><strong>{game.away_goals === null ? '—' : game.away_goals}</strong></div><span className="status-pill">{game.decision ? humanize(game.decision) : game.home_goals === null ? 'Scheduled' : 'Final'}</span></article>)}</div>{!games.data?.length && <Empty title="No games on this page.">Select a season or competition to browse the league schedule.</Empty>}<div className="activity-pagination"><button className="button subtle" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 25))}>Previous</button><span>Page {offset / 25 + 1}</span><button className="button subtle" disabled={games.data?.length !== 25} onClick={() => setOffset(offset + 25)}>Next</button></div></State></section>}
+          {view === 'schedule' && <section className="surface-card"><div className="section-heading"><div><span className="eyebrow">GAME LOG</span><h2>Schedule & results</h2></div><span className="status-pill">{humanize(competition)}</span></div><State loading={games.isPending} error={games.error}><div className="game-scoreboard-list">{games.data?.map(game => <article className="game-scoreboard" key={game.id}><span className="eyebrow"><Link to={`/games/${game.id}`}>{game.scheduled_date ?? `GAME ${game.game_number}`}</Link></span><div className="team-identity"><span>{name(game.home_franchise_id)}</span><strong>{game.home_goals === null ? '—' : game.home_goals}</strong></div><div className="team-identity"><span>{name(game.away_franchise_id)}</span><strong>{game.away_goals === null ? '—' : game.away_goals}</strong></div><span className="status-pill">{game.decision ? humanize(game.decision) : game.home_goals === null ? 'Scheduled' : 'Final'}</span></article>)}</div>{!games.data?.length && <Empty title="No games on this page.">Select a season or competition to browse the league schedule.</Empty>}<div className="activity-pagination"><button className="button subtle" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 25))}>Previous</button><span>Page {offset / 25 + 1}</span><button className="button subtle" disabled={games.data?.length !== 25} onClick={() => setOffset(offset + 25)}>Next</button></div></State></section>}
         </> : <section className="surface-card"><Empty title="The season is waiting." action={<Link className="button subtle" to="/rules">Review proposed rules</Link>}>Complete your founding setup and approve the rules before starting a season.</Empty></section>)}
 
-        {view === 'players' && <section className="surface-card"><div className="section-heading"><div><span className="eyebrow">PLAYER AVAILABILITY</span><h2>Injury report</h2><p>Recorded injuries and recovery status.</p></div></div><State loading={injuries.isPending || players.isPending} error={injuries.error || players.error}><div className="roster-browser-controls"><label>Find player<input value={injurySearch} onChange={event => {setInjurySearch(event.target.value); setInjuryOffset(0)}} placeholder="Search injury report"/></label><label>Team<select value={injuryTeam} onChange={event => {setInjuryTeam(event.target.value); setInjuryOffset(0)}}><option value="">All teams</option>{teams.data?.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}</select></label></div>{injuryRows.length ? <div className="table-wrap"><table><thead><tr><th>Player</th><th>Season</th><th>Franchise</th><th>Recovery</th></tr></thead><tbody>{injuryRows.map(injury => <tr key={injury.id}><td><Link to={`/players/${injury.player_id}`}>{players.data?.find(p => p.id === injury.player_id)?.name ?? `Player ${injury.player_id}`}</Link></td><td>{injury.season}</td><td>{name(injury.franchise_id)}</td><td>{injury.remaining_games ? `${injury.remaining_games} team games` : 'Recovered'}</td></tr>)}</tbody></table></div> : <Empty title="No injury reports match these filters">Try another player name or team.</Empty>}<Pagination offset={injuryOffset} count={filteredInjuries.length - injuryOffset} pageSize={10} label="Injury report pages" onChange={setInjuryOffset}/></State></section>}
+        {view === 'players' && <section className="surface-card"><div className="section-heading"><div><span className="eyebrow">PLAYER AVAILABILITY</span><h2>Injury report</h2><p>Recorded injuries and recovery status.</p></div></div><State loading={injuries.isPending || players.isPending} error={injuries.error || players.error}><div className="roster-browser-controls"><label>Find player<input value={injurySearch} onChange={event => {setInjurySearch(event.target.value); setInjuryOffset(0)}} placeholder="Search injury report"/></label><label>Team<select value={injuryTeam} onChange={event => {setInjuryTeam(event.target.value); setInjuryOffset(0)}}><option value="">All teams</option>{teams.data?.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}</select></label></div>{injuryRows.length ? <div className="table-wrap"><table><thead><tr><th>Player</th><th>Season</th><th>Franchise</th><th>Recovery</th></tr></thead><tbody>{injuryRows.map(injury => <tr key={injury.id}><td><Link to={`/players/${injury.player_id}`}>{players.data?.find(p => p.id === injury.player_id)?.name ?? `Player ${injury.player_id}`}</Link></td><td>{injury.season}</td><td>{name(injury.franchise_id)}</td><td><div>{injury.remaining_games ? `${injury.remaining_games} team games` : 'Recovered'}</div>{injury.injured_reserve && <span className="status-pill">INJURED RESERVE</span>}{injury.replacement_player_id && <small className="muted">Replacement: {players.data?.find(player => player.id === injury.replacement_player_id)?.name ?? 'Called up'}</small>}</td></tr>)}</tbody></table></div> : <Empty title="No injury reports match these filters">Try another player name or team.</Empty>}<Pagination offset={injuryOffset} count={filteredInjuries.length - injuryOffset} pageSize={10} label="Injury report pages" onChange={setInjuryOffset}/></State></section>}
       </>}
     </div>
   </State>

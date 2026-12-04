@@ -23,7 +23,7 @@ def proposed_weights() -> dict[str, dict[str, float]]:
 @dataclass(frozen=True)
 class RulesProposal:
     version: str = "proposed-1"
-    regular_games: int = 80
+    regular_games: int = 40
     schedule_method: str = "balanced_home_away_round_robin"
     tiebreakers: tuple[str, ...] = ("points", "wins", "regulation_wins", "goal_difference", "goals_for", "franchise_id")
     overtime_minutes: int = 5
@@ -31,8 +31,8 @@ class RulesProposal:
     attempts_per_minute: float = .95
     scoring_probability: float = .082
     home_advantage: float = .012
-    injury_probability: float = .0015
-    injury_max_games: int = 4
+    injury_probability: float = .003
+    injury_max_games: int = 8
     retirement_start_experience: int = 12
     retirement_probability: float = .06
     exceptional_growth_probability: float = .03
@@ -44,8 +44,8 @@ class RulesProposal:
     weights: dict[str, dict[str, float]] = field(default_factory=proposed_weights)
 
     def validate(self) -> None:
-        if self.regular_games != 80:
-            raise ValueError("The approved league baseline requires 80 games per franchise")
+        if self.regular_games not in (40, 80):
+            raise ValueError("The supported season formats are 40 or 80 games per franchise")
         if self.schedule_method != "balanced_home_away_round_robin":
             raise ValueError("Unsupported schedule method")
         if self.gm_preferences != "persisted_identity_seeded_profiles_v1":

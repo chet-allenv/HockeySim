@@ -4,7 +4,6 @@ BEGIN IMMEDIATE takes the write lock before cross-row checks, preventing races
 between two commissioner tabs. No simulation or phase changes are exposed yet.
 """
 from contextlib import contextmanager
-from datetime import date
 import json
 import unicodedata
 
@@ -17,6 +16,7 @@ from app.db.session import Base
 from app.repositories.directory import DirectoryRepository
 from app.schemas import FranchiseCreate, GMCreate, LeagueCreate, PlayerCreate, ValidationIssue, ValidationReport
 from app.services.activity import record_activity
+from app.simulation.calendar import season_start_date
 from app.agents.preferences import initial_preferences
 
 
@@ -189,7 +189,7 @@ class LeagueService:
         if len(self.repo.roster(team.id)) >= 9:
             raise DomainError("The active roster is full (nine players)")
         self.validate_roster_position(player, slot, season)
-        self.session.add(RosterMembership(player_id=player.id, franchise_id=team.id, season=season, assigned_position=slot))
+        self.session.add(RosterMembership(player_id=player.id, franchise_id=team.id, season=season, start_date=league.current_date or season_start_date(season), assigned_position=slot))
 
     @staticmethod
     def validate_roster_position(player: Player, slot: str, season: int) -> None:
@@ -256,7 +256,8 @@ class LeagueService:
                 if not league_ids:
                     record_activity(self.session, "player_retired", f"{player.name} retired from their playing career.", player_id=player.id)
                 for membership in self.session.scalars(select(RosterMembership).where(RosterMembership.player_id == player.id, RosterMembership.end_date.is_(None))):
-                    membership.end_date = date.today()
+                    franchise = self.require(Franchise, membership.franchise_id)
+                    membership.end_date = self.require(League, franchise.league_id).current_date
                     membership.roster_status = "inactive"
             for key, value in changes.items():
                 setattr(player, key, value)

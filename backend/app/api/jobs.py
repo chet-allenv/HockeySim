@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Request
 from sqlalchemy import func, select
 
-from app.models import LeagueSeason, SeasonGame, WorkflowJob
+from app.models import LeagueRulesVersion, LeagueSeason, SeasonGame, WorkflowJob
 from app.schemas.jobs import GenerationJobRequest, JobOut, OffseasonJobRequest, PhaseJobRequest
 from app.services.workflows import WorkflowService, public_job
 
@@ -27,9 +27,12 @@ def progress_out(session, job):
             completed = session.scalar(select(func.count()).select_from(SeasonGame).where(SeasonGame.season_id == season_id, SeasonGame.competition == job.kind, SeasonGame.played_at.is_not(None)))
             output.result = output.result | {"games_completed": completed}
             if job.kind == "regular":
-                output.result = output.result | {"total_games": 640}
+                season = session.get(LeagueSeason, season_id)
+                rules = session.get(LeagueRulesVersion, season.rules_id) if season else None
+                total_games = 16 * (rules.proposal.get("regular_games", 40) if rules else 40) // 2
+                output.result = output.result | {"total_games": total_games}
                 if job.status != "complete":
-                    output.progress = round(100 * completed / 640, 1)
+                    output.progress = round(100 * completed / total_games, 1)
     return output
 
 

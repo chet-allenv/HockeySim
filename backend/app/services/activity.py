@@ -12,6 +12,7 @@ def record_activity(
     session.add(CommissionerActivity(
         league_id=league.id if league else None,
         season=league.current_season if league else None,
+        event_date=league.current_date if league else None,
         franchise_id=franchise_id, player_id=player_id, gm_id=gm_id,
         event_type=event_type, summary=summary,
     ))

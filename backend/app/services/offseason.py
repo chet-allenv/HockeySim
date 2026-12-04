@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import timedelta
 from pathlib import Path
 
 from sqlalchemy import func, or_, select
@@ -13,6 +13,7 @@ from app.services.activity import record_activity
 from app.services.checkpoints import CheckpointService
 from app.services.league import DomainError, LeagueService, identity, write_transaction
 from app.services.seasons import SeasonService
+from app.simulation.calendar import season_start_date
 from app.simulation.development import development_proposal
 from app.simulation.policy import GOALIE_ATTRIBUTES, SKATER_ATTRIBUTES, RulesProposal, game_seed
 from app.simulation.standings import aggregate_players, standings
@@ -51,6 +52,25 @@ class OffseasonService:
             season = SeasonService.season(self.session, league_id, league.current_season)
             if season.status != "playoffs_complete":
                 raise DomainError("Complete and review the playoffs before opening the offseason")
+            replacements = list(self.session.scalars(select(RosterMembership).join(Franchise).where(
+                Franchise.league_id == league.id, RosterMembership.end_date.is_(None), RosterMembership.injury_replacement.is_(True),
+            )))
+            for replacement in replacements:
+                replacement.end_date = league.current_date
+                replacement.roster_status = "inactive"
+                replacement.injury_replacement = False
+                for injury in self.session.scalars(select(PlayerInjury).where(PlayerInjury.replacement_player_id == replacement.player_id)):
+                    injury.replacement_player_id = None
+                player = self.leagues.require(Player, replacement.player_id)
+                record_activity(self.session, "injury_replacement_released", f"{player.name} returned to established-player free agency when the offseason opened.", league=league, franchise_id=replacement.franchise_id, player_id=player.id)
+            for membership in self.session.scalars(select(RosterMembership).join(Franchise).where(
+                Franchise.league_id == league.id, RosterMembership.end_date.is_(None), RosterMembership.injured_reserve.is_(True), RosterMembership.injury_replacement.is_(False),
+            )):
+                membership.roster_status = "active"
+                membership.injured_reserve = False
+            for injury in self.session.scalars(select(PlayerInjury).where(PlayerInjury.season_id == season.id, PlayerInjury.remaining_games > 0)):
+                injury.remaining_games = 0
+            league.current_date += timedelta(days=1)
             league.current_phase = "offseason"
             operation = LeagueOperation(league_id=league.id, season=league.current_season, action="offseason", request_key=str(request.request_key), result={"stage": "rules_review"})
             self.session.add(operation)
@@ -206,7 +226,7 @@ class OffseasonService:
             if profile.goalie_attributes:
                 player.goalie_attributes.append(GoalieAttributes(**profile.goalie_attributes.model_dump()))
             self.leagues.validate_roster_position(player, request.assigned_position, league.current_season + 1)
-            self.session.add(RosterMembership(player_id=player.id, franchise_id=team_id, season=league.current_season + 1, assigned_position=request.assigned_position))
+            self.session.add(RosterMembership(player_id=player.id, franchise_id=team_id, season=league.current_season + 1, start_date=league.current_date, assigned_position=request.assigned_position))
             selection = DraftSelection(league_id=league.id, season=league.current_season + 1, selection_number=number, franchise_id=team_id, prospect_id=prospect.id, player_id=player.id, ratings_at_selection=prospect.profile)
             self.session.add(selection)
             prospect.status = "selected"
@@ -232,7 +252,7 @@ class OffseasonService:
                 raise DomainError("The active roster is full")
             rating_season = league.current_season + 1 if any(a.season == league.current_season + 1 for a in player.attributes) else league.current_season
             self.leagues.validate_roster_position(player, request.assigned_position, rating_season)
-            self.session.add(RosterMembership(player_id=player.id, franchise_id=team.id, season=rating_season, assigned_position=request.assigned_position))
+            self.session.add(RosterMembership(player_id=player.id, franchise_id=team.id, season=rating_season, start_date=league.current_date, assigned_position=request.assigned_position))
             record_activity(self.session, "free_agent_signed", f"{player.name} signed with {team.name} as an established free agent.", league=league, franchise_id=team.id, player_id=player.id)
         return player
 
@@ -244,7 +264,7 @@ class OffseasonService:
             team = self.leagues.require(Franchise, membership.franchise_id)
             if membership.player_id != player.id or team.league_id != league.id or membership.end_date is not None:
                 raise DomainError("Player affiliation changed. Refresh before releasing.")
-            membership.end_date = date.today()
+            membership.end_date = league.current_date
             membership.roster_status = "inactive"
             record_activity(self.session, "roster_released", f"{player.name} was released by {team.name} into established-player free agency.", league=league, franchise_id=team.id, player_id=player.id)
         return player
@@ -280,7 +300,7 @@ class OffseasonService:
 
             retired_ids = {review.player_id for review in reviews if review.proposal.get("retire")}
             for member in self.session.scalars(select(RosterMembership).join(Franchise).where(Franchise.league_id == league.id, RosterMembership.end_date.is_(None), RosterMembership.player_id.in_(retired_ids))):
-                member.end_date = date.today()
+                member.end_date = league.current_date
                 member.roster_status = "inactive"
                 player = self.leagues.require(Player, member.player_id)
                 team = self.leagues.require(Franchise, member.franchise_id)
@@ -435,7 +455,7 @@ class OffseasonService:
             if profile.goalie_attributes:
                 player.goalie_attributes.append(GoalieAttributes(**profile.goalie_attributes.model_dump()))
             for member in roster:
-                member.end_date = date.today()
+                member.end_date = league.current_date
                 member.roster_status = "inactive"
             self.session.flush()
             for player_id, slot in decision.assignments:
@@ -443,7 +463,7 @@ class OffseasonService:
                 assigned = player if actual_id == player.id else self.leagues.require(Player, actual_id)
                 rating_season = next_season if any(attribute.season == next_season for attribute in assigned.attributes) else league.current_season
                 self.leagues.validate_roster_position(assigned, slot, rating_season)
-                self.session.add(RosterMembership(player_id=actual_id, franchise_id=team_id, season=rating_season, assigned_position=slot))
+                self.session.add(RosterMembership(player_id=actual_id, franchise_id=team_id, season=rating_season, start_date=league.current_date, assigned_position=slot))
             for signed_id in additions:
                 available_free.remove(signed_id)
                 recovery_signings += 1
@@ -478,7 +498,7 @@ class OffseasonService:
                 review.status = "approved"
             retired_ids = {review.player_id for review in reviews if review.proposal.get("retire")}
             for member in self.session.scalars(select(RosterMembership).join(Franchise).where(Franchise.league_id == league.id, RosterMembership.end_date.is_(None), RosterMembership.player_id.in_(retired_ids))):
-                member.end_date = date.today()
+                member.end_date = league.current_date
                 member.roster_status = "inactive"
                 record_activity(self.session, "retirement_roster_move", "An approved retirement closed the player's next-season roster assignment.", league=league, franchise_id=member.franchise_id, player_id=member.player_id)
             self.session.flush()
@@ -523,7 +543,7 @@ class OffseasonService:
                         break
                     rating_season = next_season if any(attribute.season == next_season for attribute in player.attributes) else league.current_season
                     self.leagues.validate_roster_position(player, slot, rating_season)
-                    self.session.add(RosterMembership(player_id=player.id, franchise_id=team.id, season=next_season, assigned_position=slot))
+                    self.session.add(RosterMembership(player_id=player.id, franchise_id=team.id, season=next_season, start_date=league.current_date, assigned_position=slot))
                     self.session.flush()
                     free_agents.remove(player)
                     signed += 1
@@ -534,11 +554,11 @@ class OffseasonService:
                 if not decision.assignments:
                     raise DomainError(f"{team.name} needs commissioner help to form an eligible next-season starting lineup")
                 for member in roster:
-                    member.end_date = date.today()
+                    member.end_date = league.current_date
                     member.roster_status = "inactive"
                 self.session.flush()
                 for player_id, slot in decision.assignments:
-                    self.session.add(RosterMembership(player_id=player_id, franchise_id=team.id, season=next_season, assigned_position=slot))
+                    self.session.add(RosterMembership(player_id=player_id, franchise_id=team.id, season=next_season, start_date=league.current_date, assigned_position=slot))
                 record_activity(self.session, "gm_lineup_applied", f"{team.name}'s GM set the next-season lineup and bench from the eligible roster.", league=league, franchise_id=team.id, gm_id=agent.gm_id)
             summary = operation.result.get("automation_summary", {}) | {"established_free_agents_signed": signed + operation.result.get("automation_summary", {}).get("draft_recovery_signings", 0), "automated_lineups": len(teams)}
             operation.result = operation.result | {"automation_summary": summary, "automation_stage": "lineups_complete"}
@@ -579,7 +599,7 @@ class OffseasonService:
                 if proposal["retire"]:
                     player.career_status = "retired"
                     for membership in self.session.scalars(select(RosterMembership).where(RosterMembership.player_id == player.id, RosterMembership.end_date.is_(None))):
-                        membership.end_date = date.today()
+                        membership.end_date = league.current_date
                         membership.roster_status = "inactive"
                     record_activity(self.session, "player_retired", f"{player.name}'s permanent retirement took effect after commissioner review.", league=league, player_id=player.id)
                     continue
@@ -591,17 +611,33 @@ class OffseasonService:
                 player.attributes.append(PlayerAttributes(season=next_season, overall_rating=player.overall_rating, potential_rating=player.potential_rating, **proposal["attributes"], **context))
                 if proposal["goalie_attributes"]:
                     player.goalie_attributes.append(GoalieAttributes(season=next_season, **proposal["goalie_attributes"]))
+            injury_replacements = list(self.session.scalars(select(RosterMembership).join(Franchise).where(
+                Franchise.league_id == league.id, RosterMembership.end_date.is_(None), RosterMembership.injury_replacement.is_(True),
+            )))
+            for replacement in injury_replacements:
+                replacement.end_date = league.current_date
+                replacement.roster_status = "inactive"
+                replacement.injury_replacement = False
+                for injury in self.session.scalars(select(PlayerInjury).where(PlayerInjury.replacement_player_id == replacement.player_id)):
+                    injury.replacement_player_id = None
+                player = self.leagues.require(Player, replacement.player_id)
+                record_activity(self.session, "injury_replacement_released", f"{player.name} returned to established-player free agency at offseason roster reset.", league=league, franchise_id=replacement.franchise_id, player_id=player.id)
+            for injured_member in self.session.scalars(select(RosterMembership).join(Franchise).where(
+                Franchise.league_id == league.id, RosterMembership.end_date.is_(None), RosterMembership.injured_reserve.is_(True), RosterMembership.injury_replacement.is_(False),
+            )):
+                injured_member.roster_status = "active"
+                injured_member.injured_reserve = False
             memberships = list(self.session.scalars(select(RosterMembership).join(Franchise).where(Franchise.league_id == league.id, RosterMembership.end_date.is_(None))))
             for membership in memberships:
                 if membership.season < next_season:
-                    membership.end_date = date.today()
+                    membership.end_date = league.current_date
                     membership.roster_status = "inactive"
             self.session.flush()
             for membership in memberships:
                 if membership.season < next_season:
                     player = self.leagues.require(Player, membership.player_id)
                     if player.career_status == "active":
-                        self.session.add(RosterMembership(player_id=player.id, franchise_id=membership.franchise_id, season=next_season, assigned_position=membership.assigned_position))
+                        self.session.add(RosterMembership(player_id=player.id, franchise_id=membership.franchise_id, season=next_season, start_date=season_start_date(next_season), assigned_position=membership.assigned_position))
             for injury in self.session.scalars(select(PlayerInjury).where(PlayerInjury.season_id == season.id, PlayerInjury.remaining_games > 0)):
                 injury.remaining_games = 0
             from app.services.gm_careers import executive_season_participants
@@ -622,5 +658,6 @@ class OffseasonService:
             offseason.result = offseason.result | {"stage": "complete"}
             season.status = "offseason_complete"
             league.current_season = next_season
+            league.current_date = season_start_date(next_season)
             record_activity(self.session, "season_advanced", f"Offseason review and draft completed. Season {next_season} is ready; no games were simulated automatically.", league=league)
         return operation

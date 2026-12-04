@@ -1,15 +1,16 @@
 """Resumable, idempotent phase execution; a regular season never runs playoffs."""
 from collections import Counter
 from dataclasses import asdict
+from datetime import timedelta
 from pathlib import Path
 from collections.abc import Callable
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.models import Franchise, GeneralManager, League, LeagueOperation, LeagueRulesVersion, LeagueSeason, Player, PlayerGameStatistics, PlayerInjury, PlayoffSeries, SeasonGame, utcnow
+from app.models import Franchise, GeneralManager, League, LeagueOperation, LeagueRulesVersion, LeagueSeason, Player, PlayerGameStatistics, PlayerInjury, PlayoffSeries, RosterMembership, SeasonGame, utcnow
 from app.repositories.directory import DirectoryRepository
-from app.schemas.seasons import RulesApproval, RunPhase
+from app.schemas.seasons import CalendarAdvance, RulesApproval, RunPhase
 from app.services.activity import record_activity
 from app.services.league import DomainError, LeagueService, write_transaction
 from app.simulation.game import ENGINE_VERSION, SUPPORTED_ENGINE_VERSIONS, PlayedGame, RatedPlayer, TeamLineup, player_statistics, simulate_game
@@ -17,6 +18,7 @@ from app.simulation.policy import GOALIE_ATTRIBUTES, POSITIONS, SKATER_ATTRIBUTE
 from app.simulation.schedule import schedule_games
 from app.simulation.standings import aggregate_players, standings, validate_season
 from app.simulation.calibration import calibration_report
+from app.simulation.calendar import regular_season_end_date, schedule_round_date, season_start_date
 from app.agents.deterministic import match_lineup
 
 
@@ -75,7 +77,8 @@ class RulesService:
             if record.status == "approved":
                 return record
             record.calibration_report = calibration_report(RulesProposal.from_payload(record.proposal))
-            record_activity(self.session, "rules_calibrated", f"Rules version {record.version} completed a synthetic 640-game engine calibration for commissioner review.", league=league)
+            games = 16 * proposal.regular_games // 2
+            record_activity(self.session, "rules_calibrated", f"Rules version {record.version} completed a synthetic {games}-game engine calibration for commissioner review.", league=league)
         return record
 
 
@@ -133,8 +136,11 @@ class SeasonService:
                 session.add(season)
                 session.flush()
                 policy = RulesProposal.from_payload(approved.proposal)
-                for number, game in enumerate(schedule_games([team.id for team in self.teams(session, league_id)], request.seed, policy.regular_games), 1):
-                    session.add(SeasonGame(season_id=season.id, competition="regular", game_number=number, schedule_round=game.sequence, home_franchise_id=game.home_franchise_id, away_franchise_id=game.away_franchise_id, random_seed=game_seed(request.seed, game.game_id)))
+                league.current_date = season_start_date(league.current_season)
+                schedule = schedule_games([team.id for team in self.teams(session, league_id)], request.seed, policy.regular_games)
+                round_count = max(game.sequence for game in schedule)
+                for number, game in enumerate(schedule, 1):
+                    session.add(SeasonGame(season_id=season.id, competition="regular", game_number=number, schedule_round=game.sequence, scheduled_date=schedule_round_date(league.current_season, game.sequence, round_count), home_franchise_id=game.home_franchise_id, away_franchise_id=game.away_franchise_id, random_seed=game_seed(request.seed, game.game_id)))
                 league.current_phase = "regular_season"
             elif action == "playoffs":
                 season = self.season(session, league_id, league.current_season)
@@ -161,7 +167,106 @@ class SeasonService:
             return operation.id
 
     @staticmethod
+    def _move_injured_to_reserve(session: Session, team: Franchise, season: LeagueSeason) -> None:
+        injured_ids = set(session.scalars(select(PlayerInjury.player_id).where(
+            PlayerInjury.season_id == season.id, PlayerInjury.franchise_id == team.id, PlayerInjury.remaining_games > 0,
+        )))
+        if not injured_ids:
+            return
+        memberships = session.scalars(select(RosterMembership).where(
+            RosterMembership.franchise_id == team.id, RosterMembership.player_id.in_(injured_ids),
+            RosterMembership.end_date.is_(None), RosterMembership.roster_status == "active",
+        )).all()
+        for member in memberships:
+            member.roster_status = "inactive"
+            member.injured_reserve = True
+            player = session.get(Player, member.player_id)
+            record_activity(session, "player_injured_reserve", f"{player.name} moved to injured reserve for {team.name}, opening an active roster place.", league=session.get(League, team.league_id), franchise_id=team.id, player_id=player.id)
+
+    @staticmethod
+    def _call_up_injury_replacement(session: Session, team: Franchise, season: LeagueSeason, position: str) -> bool:
+        roster = DirectoryRepository(session).roster(team.id)
+        if len(roster) >= 9:
+            return False
+        ir_members = session.scalars(select(RosterMembership).where(
+            RosterMembership.franchise_id == team.id, RosterMembership.end_date.is_(None),
+            RosterMembership.injured_reserve.is_(True), RosterMembership.assigned_position == position,
+        )).all()
+        if not ir_members:
+            return False
+        ir_player_ids = [member.player_id for member in ir_members]
+        injury = session.scalar(select(PlayerInjury).where(
+            PlayerInjury.season_id == season.id, PlayerInjury.franchise_id == team.id,
+            PlayerInjury.player_id.in_(ir_player_ids), PlayerInjury.remaining_games > 0,
+            PlayerInjury.replacement_player_id.is_(None),
+        ).order_by(PlayerInjury.id.desc()))
+        if not injury:
+            return False
+        history_ids = select(RosterMembership.player_id).join(Franchise).where(Franchise.league_id == team.league_id)
+        current_ids = select(RosterMembership.player_id).where(RosterMembership.end_date.is_(None))
+        injured_ids = select(PlayerInjury.player_id).join(LeagueSeason).where(
+            LeagueSeason.league_id == team.league_id, LeagueSeason.season == season.season,
+            PlayerInjury.remaining_games > 0,
+        )
+        candidates = list(session.scalars(select(Player).where(
+            Player.id.in_(history_ids), Player.id.not_in(current_ids), Player.id.not_in(injured_ids), Player.career_status == "active",
+        )))
+        candidates = [player for player in candidates
+            if position in (player.primary_position, *player.secondary_positions)
+            and any(attribute.season == season.season for attribute in player.attributes)
+            and (position != "G" or any(attribute.season == season.season for attribute in player.goalie_attributes))]
+        if not candidates:
+            return False
+        from app.services.trades import gm_agent
+        agent = gm_agent(session, team.id)
+        player = max(candidates, key=lambda candidate: (agent.value_player(candidate.id).internal_value, -candidate.id))
+        LeagueService(session).validate_roster_position(player, position, season.season)
+        league = session.get(League, team.league_id)
+        membership = RosterMembership(
+            player_id=player.id, franchise_id=team.id, season=season.season,
+            start_date=league.current_date, assigned_position=position,
+            roster_status="active", injury_replacement=True,
+        )
+        session.add(membership)
+        injury.replacement_player_id = player.id
+        record_activity(session, "injury_replacement_signed", f"{team.name}'s GM called up established free agent {player.name} at {position} while a roster player recovers.", league=league, franchise_id=team.id, player_id=player.id, gm_id=agent.gm_id)
+        session.flush()
+        return True
+
+    @staticmethod
+    def _restore_injured_player(session: Session, league: League, injury: PlayerInjury) -> None:
+        membership = session.scalar(select(RosterMembership).where(
+            RosterMembership.player_id == injury.player_id, RosterMembership.franchise_id == injury.franchise_id,
+            RosterMembership.end_date.is_(None), RosterMembership.injured_reserve.is_(True),
+        ).order_by(RosterMembership.id.desc()))
+        if membership is None:
+            return
+        if membership.injury_replacement:
+            membership.end_date = league.current_date
+            membership.roster_status = "inactive"
+            membership.injured_reserve = False
+            for prior in session.scalars(select(PlayerInjury).where(PlayerInjury.replacement_player_id == membership.player_id)):
+                prior.replacement_player_id = None
+            player = session.get(Player, membership.player_id)
+            record_activity(session, "injury_replacement_released", f"{player.name} returned to established-player free agency after recovering from an emergency call-up injury.", league=league, franchise_id=injury.franchise_id, player_id=player.id)
+            return
+        replacement = session.scalar(select(RosterMembership).where(
+            RosterMembership.franchise_id == injury.franchise_id, RosterMembership.end_date.is_(None),
+            RosterMembership.injury_replacement.is_(True), RosterMembership.assigned_position == membership.assigned_position,
+        ).order_by(RosterMembership.id.desc()))
+        if replacement is not None:
+            replacement.end_date = league.current_date
+            replacement.roster_status = "inactive"
+            player = session.get(Player, replacement.player_id)
+            record_activity(session, "injury_replacement_released", f"{player.name} returned to established-player free agency when the injured starter recovered.", league=league, franchise_id=injury.franchise_id, player_id=player.id)
+        membership.roster_status = "active"
+        membership.injured_reserve = False
+        player = session.get(Player, membership.player_id)
+        record_activity(session, "injury_recovered", f"{player.name} returned to the active roster after recovery.", league=league, franchise_id=injury.franchise_id, player_id=player.id)
+
+    @staticmethod
     def lineup(session: Session, team: Franchise, season: LeagueSeason) -> TeamLineup:
+        SeasonService._move_injured_to_reserve(session, team, season)
         roster = DirectoryRepository(session).roster(team.id)
         memberships = {member.player_id: member for member in roster}
         injured = set(session.scalars(select(PlayerInjury.player_id).where(PlayerInjury.season_id == season.id, PlayerInjury.remaining_games > 0)))
@@ -174,6 +279,22 @@ class SeasonService:
             alternatives = [p for p in eligible if incumbent is None or p.id != incumbent.id]
             candidates[position] = ([incumbent.id] if incumbent else []) + [p.id for p in sorted(alternatives, key=lambda p: (-p.overall_rating, p.id))]
         matching = match_lineup(candidates)
+        if matching is None:
+            for position in POSITIONS:
+                if not candidates[position] and SeasonService._call_up_injury_replacement(session, team, season, position):
+                    refreshed = DirectoryRepository(session).roster(team.id)
+                    memberships = {member.player_id: member for member in refreshed}
+                    players = list(session.scalars(select(Player).where(Player.id.in_(memberships))))
+                    available = {player.id: player for player in players if player.career_status == "active"}
+                    candidates = {}
+                    for slot in POSITIONS:
+                        eligible = [player for player in available.values() if slot in (player.primary_position, *player.secondary_positions) and (slot != "G" or any(attribute.season == season.season for attribute in player.goalie_attributes))]
+                        incumbent = next((player for player in eligible if memberships[player.id].assigned_position == slot), None)
+                        alternatives = [player for player in eligible if incumbent is None or player.id != incumbent.id]
+                        candidates[slot] = ([incumbent.id] if incumbent else []) + [player.id for player in sorted(alternatives, key=lambda player: (-player.overall_rating, player.id))]
+                    matching = match_lineup(candidates)
+                    if matching is not None:
+                        break
         if matching is None:
             # The GM first exhausts natural/secondary-position options. If
             # those cannot produce six skaters, use a healthy bench skater in
@@ -216,6 +337,8 @@ class SeasonService:
             raise DomainError("This season requires a different engine version; do not silently change replay rules")
         home = session.get(Franchise, game.home_franchise_id)
         away = session.get(Franchise, game.away_franchise_id)
+        if game.scheduled_date is not None and game.scheduled_date > league.current_date:
+            league.current_date = game.scheduled_date
         home_lineup, away_lineup = self.lineup(session, home, season), self.lineup(session, away, season)
         rule = session.get(LeagueRulesVersion, season.rules_id)
         policy = RulesProposal.from_payload(rule.proposal)
@@ -228,13 +351,19 @@ class SeasonService:
         for injury in session.scalars(select(PlayerInjury).where(PlayerInjury.season_id == season.id, PlayerInjury.franchise_id.in_([home.id, away.id]), PlayerInjury.remaining_games > 0)):
             injury.remaining_games -= 1
             if injury.remaining_games == 0:
-                player = session.get(Player, injury.player_id)
-                record_activity(session, "injury_recovered", f"{player.name} is available after recovery.", league=league, franchise_id=injury.franchise_id, player_id=player.id)
+                self._restore_injured_player(session, league, injury)
         for event in result.events:
             if event.kind == "injury":
                 session.add(PlayerInjury(player_id=event.player_id, game_id=game.id, franchise_id=event.franchise_id, season_id=season.id, remaining_games=event.duration))
+                membership = session.scalar(select(RosterMembership).where(
+                    RosterMembership.player_id == event.player_id, RosterMembership.franchise_id == event.franchise_id,
+                    RosterMembership.end_date.is_(None), RosterMembership.roster_status == "active",
+                ).order_by(RosterMembership.id.desc()))
+                if membership:
+                    membership.roster_status = "inactive"
+                    membership.injured_reserve = True
                 player = session.get(Player, event.player_id)
-                record_activity(session, "player_injured", f"{player.name} will miss {event.duration} team games after a game injury.", league=league, franchise_id=event.franchise_id, player_id=player.id)
+                record_activity(session, "player_injured", f"{player.name} will miss {event.duration} team games and was placed on injured reserve.", league=league, franchise_id=event.franchise_id, player_id=player.id)
         home_score, away_score = result.score()
         record_activity(session, "game_played", f"{home.name} {home_score}–{away_score} {away.name} ({result.decision}).", league=league)
 
@@ -267,7 +396,9 @@ class SeasonService:
         if len(previous) not in (0, 1, 4, 6):
             home, away = away, home
         number = (session.scalar(select(func.max(SeasonGame.game_number)).where(SeasonGame.season_id == season.id, SeasonGame.competition == "playoffs")) or 0) + 1
-        game = SeasonGame(season_id=season.id, competition="playoffs", game_number=number, schedule_round=current.round_number, series_id=current.id, home_franchise_id=home, away_franchise_id=away, random_seed=game_seed(season.random_seed, f"playoffs-{current.round_number}-{current.series_number}-{len(previous)}"))
+        league = session.get(League, season.league_id)
+        scheduled_date = league.current_date + timedelta(days=2)
+        game = SeasonGame(season_id=season.id, competition="playoffs", game_number=number, schedule_round=current.round_number, scheduled_date=scheduled_date, series_id=current.id, home_franchise_id=home, away_franchise_id=away, random_seed=game_seed(season.random_seed, f"playoffs-{current.round_number}-{current.series_number}-{len(previous)}"))
         session.add(game)
         session.flush()
         return game
@@ -326,7 +457,9 @@ class SeasonService:
                         operation.result = {"last_game_id": game.id}
                     else:
                         games = self.completed_games(session, season.id, action)
-                        issues = validate_season(self.season_team_ids(session, season.id), games) if action == "regular" else []
+                        rule = session.get(LeagueRulesVersion, season.rules_id)
+                        policy = RulesProposal.from_payload(rule.proposal)
+                        issues = validate_season(self.season_team_ids(session, season.id), games, policy.regular_games) if action == "regular" else []
                         if issues:
                             raise DomainError("; ".join(issues))
                         season.status = "regular_complete" if action == "regular" else "playoffs_complete"
@@ -335,6 +468,65 @@ class SeasonService:
                         record_activity(session, "phase_complete", f"Season {season.season} {action} completed and is ready for review.", league=league)
                         return operation
             except DomainError as error:
+                with self.factory() as session, write_transaction(session):
+                    operation = session.get(LeagueOperation, operation_id)
+                    if operation.status == "complete":
+                        return operation
+                    operation.status = "blocked"
+                    operation.result = {"message": error.message}
+                    return operation
+
+    def advance_calendar(self, league_id: int, request: CalendarAdvance) -> LeagueOperation:
+        """Play regular-season dates through the requested calendar date."""
+        operation_id = self.start(league_id, "regular", RunPhase(expected_season=request.expected_season, request_key=request.request_key, seed=request.seed))
+        first_date = True
+        while True:
+            try:
+                with self.factory() as session, write_transaction(session):
+                    operation = session.get(LeagueOperation, operation_id)
+                    if operation.status == "complete":
+                        return operation
+                    league = session.get(League, league_id)
+                    season = self.season(session, league_id, request.expected_season)
+                    if request.through_date < league.current_date:
+                        raise DomainError("The requested date is before the current in-game date.")
+                    if request.through_date > regular_season_end_date(season.season):
+                        raise DomainError("The regular-season calendar ends on March 31; choose an earlier date.")
+                    rule = session.get(LeagueRulesVersion, season.rules_id)
+                    policy = RulesProposal.from_payload(rule.proposal)
+                    pending = session.scalars(select(SeasonGame).where(SeasonGame.season_id == season.id, SeasonGame.competition == "regular", SeasonGame.played_at.is_(None), SeasonGame.scheduled_date.is_not(None)).order_by(SeasonGame.scheduled_date, SeasonGame.schedule_round, SeasonGame.game_number)).all()
+                    if first_date and pending and request.expected_schedule_round is not None and pending[0].schedule_round != request.expected_schedule_round:
+                        raise DomainError("The calendar moved since it was opened. Refresh the calendar before advancing again.")
+                    date_games = [game for game in pending if game.scheduled_date <= request.through_date]
+                    if date_games:
+                        game_date = date_games[0].scheduled_date
+                        round_number = date_games[0].schedule_round
+                        date_games = [game for game in date_games if game.scheduled_date == game_date]
+                        for game in date_games:
+                            self.play(session, league, season, game)
+                        operation.status = "running"
+                        operation.result = {"calendar_date": game_date.isoformat(), "games_on_date": len(date_games), "games_completed": len(self.completed_games(session, season.id)), "current_schedule_round": round_number}
+                        first_date = False
+                        continue
+                    if pending:
+                        if request.through_date > league.current_date:
+                            league.current_date = request.through_date
+                        operation.status = "running"
+                        return operation
+                    if request.through_date > league.current_date:
+                        league.current_date = request.through_date
+                    games = self.completed_games(session, season.id)
+                    issues = validate_season(self.season_team_ids(session, season.id), games, policy.regular_games)
+                    if issues:
+                        raise DomainError("; ".join(issues))
+                    season.status = "regular_complete"
+                    operation.status = "complete"
+                    operation.result = {"games_completed": len(games), "season_id": season.id, "calendar_date": request.through_date.isoformat()}
+                    record_activity(session, "phase_complete", f"Season {season.season} regular season completed on the calendar.", league=league)
+                    return operation
+            except DomainError as error:
+                if error.message.startswith(("The calendar moved", "The requested date", "The regular-season calendar")):
+                    raise
                 with self.factory() as session, write_transaction(session):
                     operation = session.get(LeagueOperation, operation_id)
                     if operation.status == "complete":
